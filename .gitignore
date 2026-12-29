@@ -15,5 +15,6 @@ exports/
 *.zip
 *.pdb
 
-# Local release automation script
+# Local release automation script & handoff notes
 release_prepare.ps1
+RELEASE_LOG_LOCAL.md
