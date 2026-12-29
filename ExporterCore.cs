@@ -1,0 +1,2470 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Microsoft.Win32;
+
+namespace FgoTwChaldeaExporter
+{
+    internal enum FgoServer
+    {
+        TW = 0,
+        CN = 1,
+        JP = 2,
+        NA = 3,
+        KR = 4
+    }
+
+    internal enum PromptLevel
+    {
+        Info,
+        Working,
+        ActionRequired,
+        Success,
+        Warning,
+        Error
+    }
+
+    internal enum LogLevel
+    {
+        Step,
+        Info,
+        Warn,
+        Error,
+        Success
+    }
+
+    internal class ExporterOptions
+    {
+        public FgoServer Server;
+        public string LdPlayerDir;
+        public int InstanceIndex;
+        public string ReqableExe;
+        public string ProxyHost;
+        public string FgoPackage;
+        public string OutputDir;
+        public int TimeoutSeconds;
+        public bool Sanitize;
+        public bool AutoEnterGame;
+        public bool NoRelaunch;
+
+        public ExporterOptions()
+        {
+            Server = FgoServer.TW;
+            LdPlayerDir = null;
+            InstanceIndex = 0;
+            ReqableExe = null;
+            ProxyHost = null;
+            FgoPackage = null;
+            OutputDir = null;
+            TimeoutSeconds = 300;
+            Sanitize = true;
+            AutoEnterGame = true;
+            NoRelaunch = false;
+        }
+    }
+
+    internal class ExportResult
+    {
+        public bool Success;
+        public bool Cancelled;
+        public string ErrorMessage;
+        public bool Sanitized;
+        public int RemovedSensitiveCount;
+        public string RawLatestFile;
+        public string RawTimestampFile;
+        public string JsonLatestFile;
+        public string JsonTimestampFile;
+        public string MasterName;
+        public string MasterLv;
+        public int ServantCount;
+        public int ItemCount;
+        public int CollectionCount;
+        public int CommandCodeCount;
+        public int QuestCount;
+    }
+
+    internal class RestoreState
+    {
+        public string LdPlayerDir { get; set; }
+        public string AdbExe { get; set; }
+        public int InstanceIndex { get; set; }
+        public string ConfigPath { get; set; }
+        public string Serial { get; set; }
+        public bool WasEmulatorRunning { get; set; }
+        public bool ChangedConfig { get; set; }
+        public int OriginalAdbDebug { get; set; }
+        public bool OriginalRootMode { get; set; }
+        public bool OriginalStandaloneSysVmdk { get; set; }
+        public bool ChangedProxy { get; set; }
+        public string OriginalHttpProxy { get; set; }
+        public bool AddedAdbReverse { get; set; }
+        public int ReversePort { get; set; }
+        public bool StartedReqableByUs { get; set; }
+        public bool ChangedReqableProxySystem { get; set; }
+        public bool OriginalReqableProxySystem { get; set; }
+        public string ReqableCaptureConfigPath { get; set; }
+        public bool SavedWindowsProxy { get; set; }
+        public int OriginalWindowsProxyEnable { get; set; }
+        public string OriginalWindowsProxyServer { get; set; }
+        public bool InstalledTempCert { get; set; }
+        public bool InstalledPersistentCert { get; set; }
+        public string InstalledCertFileName { get; set; }
+        public string CreatedAt { get; set; }
+    }
+
+    internal class ProcessResult
+    {
+        public int ExitCode;
+        public string StdOut;
+        public string StdErr;
+    }
+
+    internal delegate void LogCallback(LogLevel level, string message);
+    internal delegate void StageCallback(int progressPercent, string stageTitle, string userHint, PromptLevel level);
+
+    internal class ExporterEngine
+    {
+        [DllImport("wininet.dll", SetLastError = true)]
+        private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+        private const int INTERNET_OPTION_SETTINGS_CHANGED = 39;
+        private const int INTERNET_OPTION_REFRESH = 37;
+        private const string WinInetRegSubKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+        private static string[] GetServerPackages(FgoServer server)
+        {
+            switch (server)
+            {
+                case FgoServer.CN:
+                    return new string[] { "com.bilibili.fatego", "com.bilibili.fatego.sharejoy" };
+                case FgoServer.JP:
+                    return new string[] { "com.aniplex.fategrandorder" };
+                case FgoServer.NA:
+                    return new string[] { "com.aniplex.fategrandorder.en" };
+                case FgoServer.KR:
+                    return new string[] { "com.netmarble.fgok" };
+                default:
+                    return new string[] { "com.xiaomeng.fategrandorder", "com.komoe.fgomycard", "com.aniplex.fategrandorder.tw" };
+            }
+        }
+
+        public static string GetServerCode(FgoServer server)
+        {
+            switch (server)
+            {
+                case FgoServer.CN: return "cn";
+                case FgoServer.JP: return "jp";
+                case FgoServer.NA: return "na";
+                case FgoServer.KR: return "kr";
+                default: return "tw";
+            }
+        }
+
+        public static string GetServerDisplayName(FgoServer server)
+        {
+            switch (server)
+            {
+                case FgoServer.CN: return "簡中服 (CN)";
+                case FgoServer.JP: return "日服 (JP)";
+                case FgoServer.NA: return "美服 (NA)";
+                case FgoServer.KR: return "韓服 (KR)";
+                default: return "繁中服 (TW)";
+            }
+        }
+
+        private static readonly HashSet<string> SensitiveKeysGlobal = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "userId", "receiveUserId", "usk", "authKey", "secretKey",
+            "session", "sessionId", "sessionKey", "token", "accessToken", "refreshToken",
+            "sign", "md5str", "md5key", "appuid", "appname", "rksdkid", "rkchannel",
+            "deviceinfo", "deviceId", "deviceid", "userAgent", "friendCode",
+            "birthDay", "oldBirthDay", "email", "mail",
+            "ip", "mac", "macId", "udid", "buvid"
+        };
+
+        private static readonly HashSet<string> SensitiveReplacedSections = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "user", "beforeBirthDay", "userPaymentLimit"
+        };
+
+        private static readonly HashSet<string> SensitiveUserGameKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "id", "message", "chargeRewardRecord", "firstgoldtime",
+            "regtime", "mregtime", "lasttime", "zerotime"
+        };
+
+        private static readonly HashSet<string> SensitiveResponseKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "usk"
+        };
+
+        private readonly string _stateFilePath;
+        private readonly object _restoreLock = new object();
+        private bool _restored = false;
+        private RestoreState _activeState = null;
+        private volatile bool _cancelRequested = false;
+
+        public LogCallback OnLog;
+        public StageCallback OnStage;
+
+        public ExporterEngine(string baseDir)
+        {
+            _stateFilePath = Path.Combine(baseDir, "restore_state.json");
+        }
+
+        public bool HasPendingRestoreState()
+        {
+            return File.Exists(_stateFilePath);
+        }
+
+        public void RequestCancel()
+        {
+            _cancelRequested = true;
+        }
+
+        public bool IsCancelled()
+        {
+            return _cancelRequested;
+        }
+
+        private void CheckCancelled()
+        {
+            if (_cancelRequested)
+            {
+                throw new OperationCanceledException("使用者已取消執行。");
+            }
+        }
+
+        private void EmitLog(LogLevel level, string msg)
+        {
+            LogCallback cb = OnLog;
+            if (cb != null)
+            {
+                cb(level, msg);
+            }
+        }
+
+        private void EmitStage(int percent, string stageTitle, string userHint, PromptLevel level)
+        {
+            StageCallback cb = OnStage;
+            if (cb != null)
+            {
+                cb(percent, stageTitle, userHint, level);
+            }
+        }
+
+        public bool RunRestoreOnly(bool noRelaunch)
+        {
+            _restored = false;
+            if (!File.Exists(_stateFilePath))
+            {
+                EmitStage(100, "無需還原", "目前沒有尚未還原的暫存設定 (restore_state.json)。", PromptLevel.Info);
+                EmitLog(LogLevel.Warn, "找不到 restore_state.json，目前沒有需要還原的暫存狀態。");
+                return true;
+            }
+
+            _activeState = LoadState(_stateFilePath);
+            if (_activeState == null)
+            {
+                EmitStage(0, "還原失敗", "無法讀取 restore_state.json。", PromptLevel.Error);
+                EmitLog(LogLevel.Error, "無法讀取 restore_state.json。");
+                return false;
+            }
+
+            SafeRestoreAll(noRelaunch);
+            EmitStage(100, "還原完成", "已將模擬器、憑證與代理設定還原為原始狀態。", PromptLevel.Success);
+            return true;
+        }
+
+        public ExportResult RunSanitizeExistingFile(string inputPath, string outputDir)
+        {
+            ExportResult res = new ExportResult();
+            res.Sanitized = true;
+
+            try
+            {
+                if (!File.Exists(inputPath))
+                {
+                    throw new Exception("找不到指定的檔案: " + inputPath);
+                }
+
+                EmitStage(20, "讀取與驗證檔案", "正在解析 topLogin 檔案...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "正在讀取並驗證 topLogin 檔案: " + inputPath);
+
+                string rawText;
+                string jsonText;
+                if (!TryExtractAndDecodeTopLogin(inputPath, out rawText, out jsonText))
+                {
+                    throw new Exception("指定的檔案不是有效的 FGO topLogin 資料（缺少 userSvt / userItem / userSvtCollection）。");
+                }
+
+                EmitStage(60, "去敏處理中", "正在剔除所有帳號識別與憑證欄位...", PromptLevel.Working);
+                int removedCount;
+                string sanitizedJson = SanitizeTopLoginJson(jsonText, out removedCount);
+
+                Directory.CreateDirectory(outputDir);
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                string sanitizedTimestampFile = Path.Combine(outputDir, string.Format("fgo_tw_toplogin_sanitized_{0}.json", stamp));
+                string sanitizedLatestFile = Path.Combine(outputDir, "latest_toplogin_sanitized.json");
+
+                WriteUtf8NoBom(sanitizedTimestampFile, sanitizedJson);
+                WriteUtf8NoBom(sanitizedLatestFile, sanitizedJson);
+
+                res.Success = true;
+                res.RemovedSensitiveCount = removedCount;
+                res.JsonLatestFile = sanitizedLatestFile;
+                res.JsonTimestampFile = sanitizedTimestampFile;
+                PopulateSummary(sanitizedJson, res);
+
+                EmitStage(100, "去敏匯出完成", "已產出乾淨的 Chaldea JSON（未輸出原始抓包檔）。※ 安全提醒：檔案切勿任意外傳給第三方，如造成損失後果自負！", PromptLevel.Success);
+                EmitLog(LogLevel.Success, "去敏完成！共剔除 " + removedCount + " 處敏感欄位，輸出至: " + sanitizedLatestFile);
+                EmitLog(LogLevel.Warn, "【安全提醒】請妥善保管匯出檔案，切勿任意外傳給第三方；如造成任何損失，後果自負。");
+            }
+            catch (Exception ex)
+            {
+                res.Success = false;
+                res.ErrorMessage = ex.Message;
+                EmitStage(0, "執行失敗", ex.Message, PromptLevel.Error);
+                EmitLog(LogLevel.Error, ex.Message);
+            }
+            return res;
+        }
+
+        public ExportResult RunExportFlow(ExporterOptions opts)
+        {
+            _cancelRequested = false;
+            _restored = false;
+            _activeState = null;
+
+            ExportResult result = new ExportResult();
+            result.Sanitized = opts.Sanitize;
+
+            try
+            {
+                EmitStage(5, "檢查環境與設定", "正在偵測雷電模擬器與 Reqable 環境，請稍候...", PromptLevel.Working);
+
+                // Ensure output directory exists (auto-create if missing)
+                if (string.IsNullOrEmpty(opts.OutputDir))
+                {
+                    opts.OutputDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "exports");
+                }
+                Directory.CreateDirectory(opts.OutputDir);
+                string serverCode = GetServerCode(opts.Server);
+                string serverName = GetServerDisplayName(opts.Server);
+                EmitLog(LogLevel.Info, "目標伺服器: " + serverName);
+                EmitLog(LogLevel.Info, "匯出資料夾: " + opts.OutputDir);
+                EmitLog(LogLevel.Info, "匯出模式: " + (opts.Sanitize ? "去敏模式（剔除帳號識別資訊，不寫出原始抓包檔）" : "完整模式（原始抓包 .txt + 解碼 .json）"));
+                if (opts.Server == FgoServer.JP || opts.Server == FgoServer.NA)
+                {
+                    EmitLog(LogLevel.Warn, "提醒：日服／美服官方客戶端可能有額外 SSL 校驗或模擬器偵測限制，若無法抓包請確認客戶端環境。");
+                }
+
+                // 1. Locate LDPlayer & Reqable
+                string ldDir = FindLdPlayerDir(opts.LdPlayerDir);
+                if (string.IsNullOrEmpty(ldDir))
+                {
+                    throw new Exception("找不到雷電模擬器 (LDPlayer) 安裝路徑，請確認已安裝雷電模擬器。");
+                }
+                string ldConsole = Path.Combine(ldDir, "ldconsole.exe");
+                string configPath = Path.Combine(ldDir, "vms", "config", string.Format("leidian{0}.config", opts.InstanceIndex));
+                if (!File.Exists(configPath))
+                {
+                    throw new Exception("找不到模擬器設定檔: " + configPath);
+                }
+
+                string reqableExe = FindReqableExe(opts.ReqableExe);
+                if (string.IsNullOrEmpty(reqableExe))
+                {
+                    throw new Exception("找不到 Reqable.exe，請確認已安裝 Reqable（預設路徑 C:\\Program Files\\Reqable\\Reqable.exe）。");
+                }
+
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string reqableDataDir = Path.Combine(appData, "Reqable");
+                string reqableCertPath = Path.Combine(reqableDataDir, "certificate", "reqable-root.crt");
+                string reqableCaptureDir = Path.Combine(reqableDataDir, "capture");
+                string reqableCaptureCfg = Path.Combine(reqableDataDir, "config", "capture_config");
+                string reqablePrefsPath = Path.Combine(reqableDataDir, "Reqable", "shared_preferences.json");
+
+                string adbExe = FindPreferredAdbExe(ldDir, reqablePrefsPath);
+
+                if (!File.Exists(reqableCertPath))
+                {
+                    throw new Exception("找不到 Reqable CA 憑證: " + reqableCertPath + "（請先至少開啟過一次 Reqable 產生憑證）");
+                }
+
+                int proxyPort = ReadReqableProxyPort(reqableCaptureCfg, 9000);
+                string proxyHost = ResolveProxyHost(opts.ProxyHost, reqableDataDir);
+                string certHash = ComputeAndroidCertHashOld(reqableCertPath);
+                string certFileName = certHash + ".0";
+
+                EmitLog(LogLevel.Info, "雷電模擬器路徑: " + ldDir + " (編號 " + opts.InstanceIndex + ")");
+                EmitLog(LogLevel.Info, "使用 ADB 執行檔: " + adbExe);
+                EmitLog(LogLevel.Info, "Reqable 執行檔: " + reqableExe + " (代理位址: " + proxyHost + ":" + proxyPort + ")");
+                EmitLog(LogLevel.Info, "Reqable CA 憑證雜湊: " + certFileName);
+
+                // 2. Load existing restore state or create new state
+                RestoreState state = null;
+                if (File.Exists(_stateFilePath))
+                {
+                    state = LoadState(_stateFilePath);
+                    if (state != null)
+                    {
+                        EmitLog(LogLevel.Warn, "偵測到先前的 restore_state.json，將沿用原始備份設定以便最後完整還原。");
+                    }
+                }
+
+                bool wasRunning = IsEmulatorRunning(ldConsole, opts.InstanceIndex);
+                string cfgText = File.ReadAllText(configPath, Encoding.UTF8);
+                int curAdbDebug = ReadJsonInt(cfgText, "basicSettings.adbDebug", 0);
+                bool curRootMode = ReadJsonBool(cfgText, "basicSettings.rootMode", false);
+                bool curStandaloneSys = ReadJsonBool(cfgText, "basicSettings.standaloneSysVmdk", false);
+
+                if (state == null)
+                {
+                    state = new RestoreState();
+                    state.LdPlayerDir = ldDir;
+                    state.AdbExe = adbExe;
+                    state.InstanceIndex = opts.InstanceIndex;
+                    state.ConfigPath = configPath;
+                    state.WasEmulatorRunning = wasRunning;
+                    state.OriginalAdbDebug = curAdbDebug;
+                    state.OriginalRootMode = curRootMode;
+                    state.OriginalStandaloneSysVmdk = curStandaloneSys;
+                    state.ChangedConfig = false;
+                    state.ChangedProxy = false;
+                    state.AddedAdbReverse = false;
+                    state.ReversePort = proxyPort;
+                    state.StartedReqableByUs = false;
+                    state.InstalledTempCert = false;
+                    state.InstalledPersistentCert = false;
+                    state.InstalledCertFileName = null;
+                    state.CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                }
+                else
+                {
+                    state.LdPlayerDir = ldDir;
+                    state.AdbExe = adbExe;
+                    state.InstanceIndex = opts.InstanceIndex;
+                    state.ConfigPath = configPath;
+                    state.ReversePort = proxyPort;
+                }
+
+                _activeState = state;
+                SaveState(_stateFilePath, state);
+                CheckCancelled();
+
+                // 3. Step 1: Ensure ADB Debug & Root Mode enabled in LDPlayer config
+                bool needConfigUpdate = (curAdbDebug == 0 || !curRootMode);
+                if (needConfigUpdate)
+                {
+                    EmitStage(15, "[步驟 1/6] 準備雷電模擬器 (開啟 ADB 與 Root)", "正在自動開啟雷電模擬器 ADB 偵錯並重新啟動，請稍候（無須手動操作）...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "[1/6] 自動開啟雷電模擬器 ADB 偵錯與 Root 權限...");
+                    if (wasRunning)
+                    {
+                        EmitLog(LogLevel.Info, "正在暫時關閉模擬器以套用設定...");
+                        QuitEmulatorAndWait(ldConsole, opts.InstanceIndex, 40);
+                    }
+
+                    string updatedCfg = File.ReadAllText(configPath, Encoding.UTF8);
+                    updatedCfg = SetJsonInt(updatedCfg, "basicSettings.adbDebug", 1);
+                    updatedCfg = SetJsonBool(updatedCfg, "basicSettings.rootMode", true);
+                    WriteUtf8NoBom(configPath, updatedCfg);
+                    state.ChangedConfig = true;
+                    SaveState(_stateFilePath, state);
+
+                    EmitLog(LogLevel.Info, "正在啟動雷電模擬器...");
+                    RunProcess(ldConsole, string.Format("launch --index {0}", opts.InstanceIndex), 15000);
+                }
+                else if (!wasRunning)
+                {
+                    EmitStage(15, "[步驟 1/6] 啟動雷電模擬器", "正在啟動雷電模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "[1/6] 啟動雷電模擬器...");
+                    RunProcess(ldConsole, string.Format("launch --index {0}", opts.InstanceIndex), 15000);
+                }
+                else
+                {
+                    EmitStage(15, "[步驟 1/6] 連線雷電模擬器", "雷電模擬器已啟動，正在確認 ADB 連線...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "[1/6] 雷電模擬器已執行且已啟用 ADB 偵錯與 Root。");
+                }
+
+                // Wait for ADB & Android boot
+                string serial = WaitForEmulatorAdbAndBoot(adbExe, opts.InstanceIndex, 90);
+                state.Serial = serial;
+                SaveState(_stateFilePath, state);
+                EmitLog(LogLevel.Info, "ADB 已連線至模擬器: " + serial);
+                CheckCancelled();
+
+                // 4. Step 2: Install Reqable CA certificate
+                EmitStage(32, "[步驟 2/6] 安裝 Reqable 系統 CA 憑證", "正在自動安裝 Reqable 系統憑證至模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[2/6] 檢查並自動安裝 Reqable 系統 CA 憑證...");
+                bool certInstalled = EnsureReqableCertInstalled(adbExe, serial, reqableCertPath, certFileName, ldConsole, configPath, state);
+                if (!certInstalled)
+                {
+                    throw new Exception("無法在模擬器中安裝 Reqable CA 系統憑證。");
+                }
+                serial = state.Serial;
+                CheckCancelled();
+
+                // 5. Step 3: Start Reqable (without modifying Windows PC proxy)
+                EmitStage(46, "[步驟 3/6] 啟動 Reqable 抓包代理", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理），請稍候...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[3/6] 啟動 Reqable 並確認抓包代理運作中（不更改 Windows 系統代理）...");
+                EnsureReqableRunningAndListening(reqableExe, reqableCaptureDir, reqableCaptureCfg, proxyPort, state);
+                SaveState(_stateFilePath, state);
+                CheckCancelled();
+
+                // 6. Step 4: Configure Android global proxy to Reqable LAN IP:port
+                string proxyAddr = proxyHost + ":" + proxyPort;
+                EmitStage(58, "[步驟 4/6] 設定模擬器代理並驗證連線", "正在套用模擬器全域代理 " + proxyAddr + " 並測試連線...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[4/6] 自動設定模擬器全域代理為 " + proxyAddr + " (對齊 Reqable 監聽位址)...");
+                if (!state.ChangedProxy)
+                {
+                    ProcessResult proxyGet = RunProcess(adbExe, string.Format("-s {0} shell settings get global http_proxy", serial), 10000);
+                    string origProxy = (proxyGet.StdOut ?? "").Trim();
+                    state.OriginalHttpProxy = origProxy;
+                    state.ChangedProxy = true;
+                }
+                SaveState(_stateFilePath, state);
+
+                ProcessResult setProxyRes = RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy {1}", serial, proxyAddr), 10000);
+                if (setProxyRes.ExitCode != 0)
+                {
+                    throw new Exception("設定模擬器代理失敗: " + setProxyRes.StdErr);
+                }
+                EmitLog(LogLevel.Info, "模擬器全域代理已設定為 " + proxyAddr + "（原始設定: " + (string.IsNullOrEmpty(state.OriginalHttpProxy) ? "null" : state.OriginalHttpProxy) + "）");
+
+                ProcessResult netChk = RunProcess(adbExe, string.Format("-s {0} shell \"busybox wget -T 3 -qO- http://{1}/ >/dev/null 2>&1 && echo OK || echo FAIL\"", serial, proxyAddr), 8000);
+                if (netChk.StdOut != null && netChk.StdOut.IndexOf("OK", StringComparison.Ordinal) >= 0)
+                {
+                    EmitLog(LogLevel.Info, "連線測試通過：模擬器可順利連線至 Reqable (" + proxyAddr + ")。");
+                }
+                else
+                {
+                    EmitLog(LogLevel.Warn, "模擬器連線至 " + proxyAddr + " 測試未回傳 OK，請確認防火牆允許 Reqable。");
+                }
+                CheckCancelled();
+
+                // 7. Step 5: Detect & Launch FGO for selected server and wait for user to enter game
+                EmitStage(68, "[步驟 5/6] 啟動 FGO " + serverName + " 並等待登入", "正在自動啟動 FGO " + serverName + "...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[5/6] 啟動 FGO " + serverName + " 並監聽登入封包 (toplogin)...");
+                string fgoPkg = DetectFgoPackage(adbExe, serial, opts.Server, opts.FgoPackage);
+                if (string.IsNullOrEmpty(fgoPkg))
+                {
+                    throw new Exception("在模擬器中找不到 FGO " + serverName + " 應用程式（預期套件：" + string.Join(" / ", GetServerPackages(opts.Server)) + "），請確認已安裝或選擇正確的伺服器。");
+                }
+                EmitLog(LogLevel.Info, "偵測到 FGO " + serverName + " 套件: " + fgoPkg);
+
+                DateTime captureStartTime = DateTime.Now;
+                HashSet<string> existingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (Directory.Exists(reqableCaptureDir))
+                {
+                    string[] oldFiles = Directory.GetFiles(reqableCaptureDir, "*.reqable");
+                    for (int i = 0; i < oldFiles.Length; i++)
+                    {
+                        existingFiles.Add(oldFiles[i]);
+                    }
+                }
+
+                RunProcess(adbExe, string.Format("-s {0} shell am force-stop {1}", serial, fgoPkg), 10000);
+                SleepCancellable(800);
+                RunProcess(adbExe, string.Format("-s {0} shell monkey -p {1} -c android.intent.category.LAUNCHER 1", serial, fgoPkg), 10000);
+
+                EmitStage(
+                    72,
+                    opts.AutoEnterGame
+                        ? "[步驟 5/6] 全自動進入 FGO 遊戲並等待登入封包"
+                        : "[步驟 5/6] 等待手動操作：進入 FGO 遊戲主畫面",
+                    opts.AutoEnterGame
+                        ? "已啟動 FGO，正在偵測畫面並自動點擊進入遊戲（若出現帳號登入／版本更新視窗請手動操作，剩餘 " + opts.TimeoutSeconds + " 秒）..."
+                        : "【需要手動操作】請到雷電模擬器中點擊進入 FGO 遊戲，直到出現公告或主畫面（地球儀）！程式會自動偵測登入資料（剩餘 " + opts.TimeoutSeconds + " 秒）。",
+                    opts.AutoEnterGame ? PromptLevel.Working : PromptLevel.ActionRequired);
+
+                string capturedRaw;
+                string capturedJson;
+                string capturedSourceFile;
+                bool captured = WaitForTopLoginCapture(
+                    adbExe,
+                    serial,
+                    fgoPkg,
+                    opts.AutoEnterGame,
+                    reqableCaptureDir,
+                    captureStartTime,
+                    existingFiles,
+                    opts.TimeoutSeconds,
+                    out capturedRaw,
+                    out capturedJson,
+                    out capturedSourceFile);
+
+                if (!captured)
+                {
+                    throw new Exception("在 " + opts.TimeoutSeconds + " 秒內未偵測到 FGO topLogin 登入資料，請確認遊戲有正常登入至主畫面。");
+                }
+
+                // 8. Step 6: Export Chaldea-compatible files
+                EmitStage(86, "[步驟 6/6] 解碼與匯出 Chaldea 檔案", "已擷取到 topLogin 資料！正在匯出 Chaldea 格式檔案，請稍候...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[6/6] 偵測到 topLogin 資料！正在解碼並匯出 Chaldea 格式檔案...");
+
+                Directory.CreateDirectory(opts.OutputDir);
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+
+                if (opts.Sanitize)
+                {
+                    EmitLog(LogLevel.Info, "已啟用去敏模式：正在剔除帳號識別／憑證資訊，且不會寫出原始抓包檔...");
+                    int removedCount;
+                    string sanitizedJson = SanitizeTopLoginJson(capturedJson, out removedCount);
+
+                    string sanitizedTimestampFile = Path.Combine(opts.OutputDir, string.Format("fgo_{0}_toplogin_sanitized_{1}.json", serverCode, stamp));
+                    string sanitizedLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_sanitized.json", serverCode));
+
+                    WriteUtf8NoBom(sanitizedTimestampFile, sanitizedJson);
+                    WriteUtf8NoBom(sanitizedLatestFile, sanitizedJson);
+
+                    result.RemovedSensitiveCount = removedCount;
+                    result.JsonLatestFile = sanitizedLatestFile;
+                    result.JsonTimestampFile = sanitizedTimestampFile;
+                    PopulateSummary(sanitizedJson, result);
+
+                    EmitLog(LogLevel.Success, "去敏匯出完成！已剔除 " + removedCount + " 處敏感欄位。");
+                    EmitLog(LogLevel.Info, "最新檔: " + sanitizedLatestFile);
+                    EmitLog(LogLevel.Info, "備份檔: " + sanitizedTimestampFile);
+                }
+                else
+                {
+                    string rawTimestampFile = Path.Combine(opts.OutputDir, string.Format("fgo_{0}_toplogin_chaldea_{1}.txt", serverCode, stamp));
+                    string jsonTimestampFile = Path.Combine(opts.OutputDir, string.Format("fgo_{0}_toplogin_decoded_{1}.json", serverCode, stamp));
+                    string rawLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_chaldea.txt", serverCode));
+                    string jsonLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_chaldea.json", serverCode));
+
+                    WriteUtf8NoBom(rawTimestampFile, capturedRaw);
+                    WriteUtf8NoBom(rawLatestFile, capturedRaw);
+                    WriteUtf8NoBom(jsonTimestampFile, capturedJson);
+                    WriteUtf8NoBom(jsonLatestFile, capturedJson);
+
+                    result.RawLatestFile = rawLatestFile;
+                    result.RawTimestampFile = rawTimestampFile;
+                    result.JsonLatestFile = jsonLatestFile;
+                    result.JsonTimestampFile = jsonTimestampFile;
+                    PopulateSummary(capturedJson, result);
+
+                    EmitLog(LogLevel.Success, "完整匯出完成！");
+                    EmitLog(LogLevel.Info, "原始抓包檔: " + rawLatestFile);
+                    EmitLog(LogLevel.Info, "解碼 JSON:  " + jsonLatestFile);
+                }
+
+                EmitLog(LogLevel.Info, string.Format("資料摘要：從者/禮裝 {0} 筆｜道具 {1} 種｜圖鑑 {2} 筆｜指令紋章 {3} 筆｜關卡 {4} 筆",
+                    result.ServantCount, result.ItemCount, result.CollectionCount, result.CommandCodeCount, result.QuestCount));
+
+                result.Success = true;
+            }
+            catch (OperationCanceledException)
+            {
+                result.Success = false;
+                result.Cancelled = true;
+                result.ErrorMessage = "已取消執行。";
+                EmitLog(LogLevel.Warn, "使用者取消執行，正在自動還原所有設定...");
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.ErrorMessage = ex.Message;
+                EmitLog(LogLevel.Error, "執行過程發生錯誤: " + ex.Message);
+            }
+            finally
+            {
+                EmitStage(93, "自動還原環境設定中", "正在自動清除代理、移除系統憑證並還原雷電模擬器原始設定，請勿強制關閉...", PromptLevel.Working);
+                SafeRestoreAll(opts.NoRelaunch);
+
+                if (result.Success)
+                {
+                    string mainFile = opts.Sanitize ? result.JsonLatestFile : result.RawLatestFile;
+                    EmitLog(LogLevel.Warn, "【安全提醒】請妥善保管匯出檔案，切勿任意外傳給第三方；如造成任何帳號或資料損失，後果自負。");
+                    EmitStage(
+                        100,
+                        "匯出完成，所有設定已還原！",
+                        string.Format("已完成 {0} 匯出（從者/禮裝 {1} 筆、道具 {2} 種、關卡 {3} 筆），檔案：{4}。※ 切勿將檔案外傳給第三方，如造成損失後果自負！",
+                            GetServerDisplayName(opts.Server), result.ServantCount, result.ItemCount, result.QuestCount, Path.GetFileName(mainFile)),
+                        PromptLevel.Success);
+                }
+                else if (result.Cancelled)
+                {
+                    EmitStage(0, "已取消並完成還原", "已中止本次流程，並將模擬器、憑證與代理設定還原為原始狀態。", PromptLevel.Warning);
+                }
+                else
+                {
+                    EmitStage(0, "匯出失敗（已還原設定）", "發生錯誤：" + result.ErrorMessage + "（已自動還原模擬器與代理設定）", PromptLevel.Error);
+                }
+            }
+
+            return result;
+        }
+
+        private bool EnsureReqableCertInstalled(
+            string adbExe,
+            string serial,
+            string reqableCertPath,
+            string certFileName,
+            string ldConsole,
+            string configPath,
+            RestoreState state)
+        {
+            string checkCmd = string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", serial, certFileName);
+            ProcessResult chk = RunProcess(adbExe, checkCmd, 10000);
+            if (chk.ExitCode == 0 && chk.StdOut != null && chk.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                EmitLog(LogLevel.Info, "模擬器系統憑證區已存在 " + certFileName + "，略過安裝。");
+                return true;
+            }
+
+            string remoteTmpCert = "/data/local/tmp/" + certFileName;
+            ProcessResult pushRes = RunProcess(adbExe, string.Format("-s {0} push \"{1}\" {2}", serial, reqableCertPath, remoteTmpCert), 15000);
+            if (pushRes.ExitCode != 0)
+            {
+                EmitLog(LogLevel.Error, "推送憑證到模擬器失敗: " + pushRes.StdErr);
+                return false;
+            }
+
+            // Method A: tmpfs overlay mount
+            string script =
+                "set -e\n" +
+                "mkdir -p /data/local/tmp/reqable-ca-copy\n" +
+                "chmod 700 /data/local/tmp/reqable-ca-copy\n" +
+                "rm -rf /data/local/tmp/reqable-ca-copy/*\n" +
+                "if [ -d \"/apex/com.android.conscrypt/cacerts\" ]; then\n" +
+                "  cp /apex/com.android.conscrypt/cacerts/* /data/local/tmp/reqable-ca-copy/\n" +
+                "else\n" +
+                "  cp /system/etc/security/cacerts/* /data/local/tmp/reqable-ca-copy/\n" +
+                "fi\n" +
+                "mount -t tmpfs tmpfs /system/etc/security/cacerts\n" +
+                "mv /data/local/tmp/reqable-ca-copy/* /system/etc/security/cacerts/\n" +
+                "cp " + remoteTmpCert + " /system/etc/security/cacerts/" + certFileName + "\n" +
+                "chown root:root /system/etc/security/cacerts/*\n" +
+                "chmod 644 /system/etc/security/cacerts/*\n" +
+                "chcon u:object_r:system_file:s0 /system/etc/security/cacerts/ 2>/dev/null || true\n" +
+                "chcon u:object_r:system_file:s0 /system/etc/security/cacerts/* 2>/dev/null || true\n" +
+                "rm -rf /data/local/tmp/reqable-ca-copy\n" +
+                "rm -f " + remoteTmpCert + "\n";
+
+            string localTmpSh = Path.Combine(Path.GetTempPath(), "fgo_reqable_cert_install.sh");
+            WriteUtf8NoBom(localTmpSh, script);
+            try
+            {
+                RunProcess(adbExe, string.Format("-s {0} push \"{1}\" /data/local/tmp/fgo_reqable_cert_install.sh", serial, localTmpSh), 10000);
+                ProcessResult shRes = RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'sh /data/local/tmp/fgo_reqable_cert_install.sh'; rm -f /data/local/tmp/fgo_reqable_cert_install.sh\"", serial), 15000);
+
+                ProcessResult verify = RunProcess(adbExe, checkCmd, 10000);
+                if (verify.ExitCode == 0 && verify.StdOut != null && verify.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state.InstalledTempCert = true;
+                    state.InstalledCertFileName = certFileName;
+                    SaveState(_stateFilePath, state);
+                    EmitLog(LogLevel.Info, "已透過記憶體掛載 (tmpfs) 安裝系統 CA 憑證，無須修改系統碟映像檔。");
+                    return true;
+                }
+
+                EmitLog(LogLevel.Warn, "tmpfs 掛載安裝憑證未成功 (" + (shRes.StdErr ?? "").Trim() + ")，改用系統碟可寫入模式...");
+            }
+            finally
+            {
+                try { if (File.Exists(localTmpSh)) File.Delete(localTmpSh); } catch { }
+            }
+
+            // Method B fallback: temporarily enable standaloneSysVmdk (writable system disk)
+            CheckCancelled();
+            EmitLog(LogLevel.Info, "正在啟用模擬器系統碟可寫入 (standaloneSysVmdk) 並重啟...");
+            QuitEmulatorAndWait(ldConsole, state.InstanceIndex, 40);
+            string cfgText = File.ReadAllText(configPath, Encoding.UTF8);
+            cfgText = SetJsonBool(cfgText, "basicSettings.standaloneSysVmdk", true);
+            WriteUtf8NoBom(configPath, cfgText);
+            state.ChangedConfig = true;
+            SaveState(_stateFilePath, state);
+
+            RunProcess(ldConsole, string.Format("launch --index {0}", state.InstanceIndex), 15000);
+            string newSerial = WaitForEmulatorAdbAndBoot(adbExe, state.InstanceIndex, 90);
+            state.Serial = newSerial;
+            SaveState(_stateFilePath, state);
+
+            RunProcess(adbExe, string.Format("-s {0} push \"{1}\" {2}", newSerial, reqableCertPath, remoteTmpCert), 15000);
+            string rwCmd = string.Format(
+                "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null) && cp {1} /system/etc/security/cacerts/{2} && chown root:root /system/etc/security/cacerts/{2} && chmod 644 /system/etc/security/cacerts/{2} && chcon u:object_r:system_file:s0 /system/etc/security/cacerts/{2} 2>/dev/null || true; rm -f {1}'\"",
+                newSerial, remoteTmpCert, certFileName);
+            RunProcess(adbExe, rwCmd, 15000);
+
+            ProcessResult verify2 = RunProcess(adbExe, string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", newSerial, certFileName), 10000);
+            bool ok2 = verify2.ExitCode == 0 && verify2.StdOut != null && verify2.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (ok2)
+            {
+                state.InstalledPersistentCert = true;
+                state.InstalledCertFileName = certFileName;
+                SaveState(_stateFilePath, state);
+                EmitLog(LogLevel.Info, "已寫入系統碟 CA 憑證 (" + certFileName + ")，將於匯出結束還原時自動刪除。");
+            }
+            return ok2;
+        }
+
+        private void EnsureReqableRunningAndListening(string reqableExe, string captureDir, string captureConfigPath, int proxyPort, RestoreState state)
+        {
+            if (!state.SavedWindowsProxy)
+            {
+                int winEnable;
+                string winServer;
+                ReadWindowsSystemProxy(out winEnable, out winServer);
+                state.SavedWindowsProxy = true;
+                state.OriginalWindowsProxyEnable = winEnable;
+                state.OriginalWindowsProxyServer = winServer;
+                SaveState(_stateFilePath, state);
+            }
+
+            bool alreadyRunning = Process.GetProcessesByName("Reqable").Length > 0;
+            if (!alreadyRunning)
+            {
+                if (File.Exists(captureConfigPath))
+                {
+                    try
+                    {
+                        string cfg = File.ReadAllText(captureConfigPath, Encoding.UTF8);
+                        bool origProxySystem = ReadJsonBool(cfg, "proxySystem", false);
+                        if (origProxySystem)
+                        {
+                            state.ChangedReqableProxySystem = true;
+                            state.OriginalReqableProxySystem = origProxySystem;
+                            state.ReqableCaptureConfigPath = captureConfigPath;
+                            SaveState(_stateFilePath, state);
+
+                            string updated = SetJsonBool(cfg, "proxySystem", false);
+                            WriteUtf8NoBom(captureConfigPath, updated);
+                            EmitLog(LogLevel.Info, "已暫時關閉 Reqable 的「系統代理 (proxySystem)」，避免影響 Windows 本機網路。");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog(LogLevel.Warn, "調整 Reqable proxySystem 設定失敗: " + ex.Message);
+                    }
+                }
+
+                EmitLog(LogLevel.Info, "正在啟動 Reqable...");
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = reqableExe;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                state.StartedReqableByUs = true;
+                SaveState(_stateFilePath, state);
+            }
+            else
+            {
+                EmitLog(LogLevel.Info, "Reqable 已在執行中。");
+            }
+
+            bool hinted = false;
+            DateTime deadline = DateTime.Now.AddSeconds(60);
+            while (DateTime.Now < deadline)
+            {
+                CheckCancelled();
+                if (IsTcpPortListening(proxyPort))
+                {
+                    EmitLog(LogLevel.Info, "Reqable 代理已在連接埠 " + proxyPort + " 就緒。");
+                    if (alreadyRunning)
+                    {
+                        VerifyReqableCaptureActive(captureDir, proxyPort);
+                    }
+                    return;
+                }
+                if (!hinted && (DateTime.Now > deadline.AddSeconds(-50)))
+                {
+                    EmitStage(48, "[步驟 3/6] 等待 Reqable 開啟抓包", "【需要手動操作】Reqable 尚未在連接埠 " + proxyPort + " 監聽，請在 Reqable 視窗點擊「開始抓包」按鈕。", PromptLevel.ActionRequired);
+                    EmitLog(LogLevel.Warn, "Reqable 尚未在連接埠 " + proxyPort + " 監聽，請在 Reqable 視窗點擊「開始抓包」按鈕...");
+                    hinted = true;
+                }
+                SleepCancellable(500);
+            }
+            throw new Exception("等待 Reqable 啟動代理連接埠 " + proxyPort + " 逾時。");
+        }
+
+        private void VerifyReqableCaptureActive(string captureDir, int proxyPort)
+        {
+            try
+            {
+                DateTime probeStart = DateTime.Now;
+                bool sawNewFile = false;
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://cert.reqable.com/");
+                        req.Proxy = new WebProxy("127.0.0.1", proxyPort);
+                        req.Timeout = 3000;
+                        req.Method = "GET";
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        {
+                            using (Stream s = resp.GetResponseStream())
+                            {
+                                if (s != null)
+                                {
+                                    byte[] buf = new byte[512];
+                                    s.Read(buf, 0, buf.Length);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    SleepCancellable(600);
+                    if (Directory.Exists(captureDir))
+                    {
+                        string[] files = Directory.GetFiles(captureDir, "*.reqable");
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            try
+                            {
+                                if (File.GetLastWriteTime(files[i]) >= probeStart.AddSeconds(-1))
+                                {
+                                    sawNewFile = true;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    if (sawNewFile) break;
+                }
+
+                if (!sawNewFile)
+                {
+                    EmitLog(LogLevel.Warn, "Reqable 目前可能處於「暫停抓包」狀態！請確認 Reqable 視窗已開啟抓包 (綠色按鈕)。");
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+        }
+
+        private bool WaitForTopLoginCapture(
+            string adbExe,
+            string serial,
+            string fgoPkg,
+            bool autoEnterGame,
+            string captureDir,
+            DateTime startTime,
+            HashSet<string> existingFiles,
+            int timeoutSeconds,
+            out string rawContent,
+            out string decodedJson,
+            out string sourceFile)
+        {
+            rawContent = null;
+            decodedJson = null;
+            sourceFile = null;
+
+            DateTime deadline = DateTime.Now.AddSeconds(timeoutSeconds);
+            HashSet<string> checkedNonMatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DateTime lastUiTick = DateTime.MinValue;
+            DateTime nextAutoTapTime = DateTime.Now.AddSeconds(5); // wait initial splash load
+            int autoTapCount = 0;
+            bool pausedForLoginUi = false;
+
+            while (DateTime.Now < deadline)
+            {
+                CheckCancelled();
+
+                if (Directory.Exists(captureDir))
+                {
+                    // Strategy 1: Match by req_raw-body containing key=toplogin
+                    string[] reqFiles = Directory.GetFiles(captureDir, "*-req_raw-body.reqable");
+                    for (int i = 0; i < reqFiles.Length; i++)
+                    {
+                        CheckCancelled();
+                        string reqPath = reqFiles[i];
+                        if (existingFiles.Contains(reqPath) || checkedNonMatch.Contains(reqPath)) continue;
+
+                        DateTime lw;
+                        try { lw = File.GetLastWriteTime(reqPath); } catch { continue; }
+                        if (lw < startTime.AddSeconds(-2)) { checkedNonMatch.Add(reqPath); continue; }
+
+                        string reqBody = TryReadTextShared(reqPath, 4096);
+                        if (string.IsNullOrEmpty(reqBody)) continue;
+
+                        if (reqBody.IndexOf("key=toplogin", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            string prefix = reqPath.Substring(0, reqPath.Length - "-req_raw-body.reqable".Length);
+                            string resExtract = prefix + "-res-extract-body.reqable";
+                            string resRaw = prefix + "-res-raw-body.reqable";
+
+                            EmitStage(82, "[步驟 5/6] 已偵測到登入封包！", "正在等待 FGO topLogin 完整回應寫入完成，請稍候...", PromptLevel.Working);
+                            EmitLog(LogLevel.Info, "偵測到 topLogin 請求，已停止自動點擊，等待完整回應寫入磁碟...");
+
+                            string targetRes = WaitForResponseFileReady(resExtract, resRaw, 30);
+                            if (!string.IsNullOrEmpty(targetRes))
+                            {
+                                string rawText;
+                                string jsonText;
+                                if (TryExtractAndDecodeTopLogin(targetRes, out rawText, out jsonText))
+                                {
+                                    rawContent = rawText;
+                                    decodedJson = jsonText;
+                                    sourceFile = targetRes;
+                                    return true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            checkedNonMatch.Add(reqPath);
+                        }
+                    }
+
+                    // Strategy 2: Fallback check large new res-extract-body / res-raw-body files directly
+                    List<string> candidateRes = new List<string>();
+                    candidateRes.AddRange(Directory.GetFiles(captureDir, "*-res-extract-body.reqable"));
+                    candidateRes.AddRange(Directory.GetFiles(captureDir, "*-res-raw-body.reqable"));
+                    for (int i = 0; i < candidateRes.Count; i++)
+                    {
+                        CheckCancelled();
+                        string resPath = candidateRes[i];
+                        if (existingFiles.Contains(resPath) || checkedNonMatch.Contains(resPath)) continue;
+
+                        FileInfo fi;
+                        try { fi = new FileInfo(resPath); } catch { continue; }
+                        if (fi.LastWriteTime < startTime.AddSeconds(-2)) { checkedNonMatch.Add(resPath); continue; }
+                        if (fi.Length < 10000) continue;
+
+                        if (!WaitUntilFileStable(resPath, 600, 10000)) continue;
+
+                        string rawText;
+                        string jsonText;
+                        if (TryExtractAndDecodeTopLogin(resPath, out rawText, out jsonText))
+                        {
+                            rawContent = rawText;
+                            decodedJson = jsonText;
+                            sourceFile = resPath;
+                            return true;
+                        }
+                        else
+                        {
+                            checkedNonMatch.Add(resPath);
+                        }
+                    }
+                }
+
+                // Smart screen-aware auto-tap to pass splash & title screen automatically
+                if (autoEnterGame && DateTime.Now >= nextAutoTapTime)
+                {
+                    bool tapped = TrySmartAutoTapFgo(adbExe, serial, fgoPkg, ref autoTapCount, ref pausedForLoginUi);
+                    nextAutoTapTime = DateTime.Now.AddSeconds(tapped ? 3.5 : 2.5);
+                }
+
+                if ((DateTime.Now - lastUiTick).TotalSeconds >= 1)
+                {
+                    int remaining = Math.Max(0, (int)(deadline - DateTime.Now).TotalSeconds);
+                    if (autoEnterGame && !pausedForLoginUi)
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 全自動進入 FGO 遊戲中",
+                            string.Format("正在自動偵測模擬器畫面並點擊進入遊戲（已自動點擊 {0} 次，剩餘 {1} 秒；如遇帳號登入或更新彈窗請手動操作）。", autoTapCount, remaining),
+                            PromptLevel.Working);
+                    }
+                    else if (autoEnterGame && pausedForLoginUi)
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 需要手動操作：偵測到登入／系統視窗",
+                            "【需要手動操作】模擬器目前顯示帳號登入或系統彈窗，已暫停自動點擊。請手動完成操作進入遊戲（剩餘 " + remaining + " 秒）。",
+                            PromptLevel.ActionRequired);
+                    }
+                    else
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 等待手動操作：進入 FGO 遊戲主畫面",
+                            "【需要手動操作】請到雷電模擬器中點擊進入 FGO 遊戲，直到出現公告或主畫面（地球儀）！程式會自動偵測登入資料（剩餘 " + remaining + " 秒）。",
+                            PromptLevel.ActionRequired);
+                    }
+                    lastUiTick = DateTime.Now;
+                }
+
+                SleepCancellable(400);
+            }
+
+            return false;
+        }
+
+        private bool TrySmartAutoTapFgo(string adbExe, string serial, string fgoPkg, ref int tapCount, ref bool pausedForLoginUi)
+        {
+            try
+            {
+                // 1. Check current focused window to avoid tapping on SDK login / WebView / permission dialogs
+                ProcessResult focusRes = RunProcess(adbExe, string.Format("-s {0} shell \"dumpsys window windows | grep mCurrentFocus\"", serial), 5000);
+                string focusOut = (focusRes.StdOut ?? "").Trim();
+
+                if (string.IsNullOrEmpty(focusOut) ||
+                    focusOut.IndexOf(fgoPkg, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    // Another app or system dialog is in front
+                    if (!pausedForLoginUi)
+                    {
+                        pausedForLoginUi = true;
+                        EmitLog(LogLevel.Warn, "偵測到前景非 FGO 主視窗，暫停自動點擊等待手動操作。");
+                    }
+                    return false;
+                }
+
+                bool isLoginOrDialog =
+                    focusOut.IndexOf("Login", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    focusOut.IndexOf("Auth", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    focusOut.IndexOf("WebView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    focusOut.IndexOf("Account", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    focusOut.IndexOf("Pay", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    focusOut.IndexOf("Permission", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isLoginOrDialog)
+                {
+                    if (!pausedForLoginUi)
+                    {
+                        pausedForLoginUi = true;
+                        EmitLog(LogLevel.Warn, "偵測到帳號登入或授權視窗 (" + focusOut + ")，已暫停自動點擊，請手動登入。");
+                    }
+                    return false;
+                }
+
+                if (pausedForLoginUi)
+                {
+                    pausedForLoginUi = false;
+                    EmitLog(LogLevel.Info, "已回到 FGO 遊戲主畫面，恢復自動點擊偵測。");
+                }
+
+                // 2. Capture screenshot directly via adb exec-out screencap -p into memory
+                byte[] pngBytes = RunProcessBytes(adbExe, string.Format("-s {0} exec-out screencap -p", serial), 6000);
+                if (pngBytes == null || pngBytes.Length < 1000)
+                {
+                    return false;
+                }
+
+                int width = 0;
+                int height = 0;
+                bool isTapSafeScreen = false;
+
+                using (MemoryStream ms = new MemoryStream(pngBytes))
+                using (Bitmap bmp = new Bitmap(ms))
+                {
+                    width = bmp.Width;
+                    height = bmp.Height;
+
+                    // Sample a 12x8 grid across the main viewport (15%..85% X, 15%..85% Y)
+                    double sumLuma = 0;
+                    double sumLumaSq = 0;
+                    int samples = 0;
+                    for (int gx = 0; gx < 12; gx++)
+                    {
+                        int px = (int)(width * (0.15 + 0.70 * gx / 11.0));
+                        for (int gy = 0; gy < 8; gy++)
+                        {
+                            int py = (int)(height * (0.15 + 0.70 * gy / 7.0));
+                            Color c = bmp.GetPixel(px, py);
+                            double luma = 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
+                            sumLuma += luma;
+                            sumLumaSq += luma * luma;
+                            samples++;
+                        }
+                    }
+
+                    double avgLuma = sumLuma / samples;
+                    double variance = (sumLumaSq / samples) - (avgLuma * avgLuma);
+
+                    // Skip solid black loading screens (e.g. CONNECTING... Fou running) or solid white transitions
+                    bool isBlackLoading = (avgLuma < 22.0 && variance < 250.0);
+                    bool isWhiteFade = (avgLuma > 240.0 && variance < 180.0);
+
+                    // Also check if top-left & top-right corners (10%, 10% and 90%, 10%) are pure black
+                    // while center has a dark-blue confirmation dialog (e.g. "伺服器連線中斷" over pure black)
+                    Color cTL = bmp.GetPixel((int)(width * 0.08), (int)(height * 0.10));
+                    Color cTR = bmp.GetPixel((int)(width * 0.92), (int)(height * 0.10));
+                    Color cBL = bmp.GetPixel((int)(width * 0.08), (int)(height * 0.85));
+                    bool outerAllBlack = (cTL.R + cTL.G + cTL.B < 25) &&
+                                         (cTR.R + cTR.G + cTR.B < 25) &&
+                                         (cBL.R + cBL.G + cBL.B < 25);
+
+                    // Title screen / splash / OP / announcements have rendered visuals (not black loading, not modal over black)
+                    if (!isBlackLoading && !isWhiteFade && !outerAllBlack)
+                    {
+                        isTapSafeScreen = true;
+                    }
+                }
+
+                if (!isTapSafeScreen || width <= 0 || height <= 0)
+                {
+                    return false;
+                }
+
+                // 3. Tap safe upper-center coordinate (50%, 32%):
+                //    - Advances splash / OP / title screen ("TOUCH SCREEN")
+                //    - Safely avoids bottom-left "Clear Cache" and lower dialog "Exit/Cancel" buttons
+                int tapX = (int)(width * 0.50);
+                int tapY = (int)(height * 0.32);
+                ProcessResult tapRes = RunProcess(adbExe, string.Format("-s {0} shell input tap {1} {2}", serial, tapX, tapY), 5000);
+                if (tapRes.ExitCode == 0)
+                {
+                    tapCount++;
+                    EmitLog(LogLevel.Info, string.Format("畫面偵測就緒，已自動點擊安全區域 ({0}, {1}) [第 {2} 次]", tapX, tapY, tapCount));
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private string WaitForResponseFileReady(string resExtractPath, string resRawPath, int maxWaitSeconds)
+        {
+            DateTime deadline = DateTime.Now.AddSeconds(maxWaitSeconds);
+            while (DateTime.Now < deadline)
+            {
+                CheckCancelled();
+                if (File.Exists(resExtractPath))
+                {
+                    if (WaitUntilFileStable(resExtractPath, 800, 15000))
+                    {
+                        return resExtractPath;
+                    }
+                }
+                SleepCancellable(300);
+            }
+            if (File.Exists(resRawPath) && WaitUntilFileStable(resRawPath, 800, 10000))
+            {
+                return resRawPath;
+            }
+            return null;
+        }
+
+        private bool WaitUntilFileStable(string path, int stableMs, int maxWaitMs)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            long lastLen = -1;
+            long stableStart = -1;
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                CheckCancelled();
+                try
+                {
+                    FileInfo fi = new FileInfo(path);
+                    if (!fi.Exists) return false;
+                    long len = fi.Length;
+                    if (len > 0 && len == lastLen)
+                    {
+                        if (stableStart < 0) stableStart = sw.ElapsedMilliseconds;
+                        if (sw.ElapsedMilliseconds - stableStart >= stableMs)
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        lastLen = len;
+                        stableStart = -1;
+                    }
+                }
+                catch { }
+                SleepCancellable(200);
+            }
+            return lastLen > 0;
+        }
+
+        public static bool TryExtractAndDecodeTopLogin(string path, out string rawContent, out string decodedJson)
+        {
+            rawContent = null;
+            decodedJson = null;
+
+            byte[] bytes = TryReadAllBytesShared(path);
+            if (bytes == null || bytes.Length < 100) return false;
+
+            if (bytes.Length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)
+            {
+                try
+                {
+                    using (MemoryStream ms = new MemoryStream(bytes))
+                    using (GZipStream gz = new GZipStream(ms, CompressionMode.Decompress))
+                    using (MemoryStream outMs = new MemoryStream())
+                    {
+                        gz.CopyTo(outMs);
+                        bytes = outMs.ToArray();
+                    }
+                }
+                catch { return false; }
+            }
+
+            string text = Encoding.UTF8.GetString(bytes).Trim();
+            if (text.Length < 100) return false;
+
+            string json = null;
+            if (text.StartsWith("{"))
+            {
+                json = text;
+            }
+            else if (text.StartsWith("ey"))
+            {
+                try
+                {
+                    string unescaped = PercentDecodeAscii(text);
+                    int mod4 = unescaped.Length % 4;
+                    if (mod4 > 0) unescaped = unescaped + new string('=', 4 - mod4);
+                    byte[] decodedBytes = Convert.FromBase64String(unescaped);
+                    json = Encoding.UTF8.GetString(decodedBytes);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(json) || !json.StartsWith("{")) return false;
+
+            bool hasUserSvt = json.IndexOf("\"userSvt\"", StringComparison.Ordinal) >= 0;
+            bool hasUserItem = json.IndexOf("\"userItem\"", StringComparison.Ordinal) >= 0;
+            bool hasCollection = json.IndexOf("\"userSvtCollection\"", StringComparison.Ordinal) >= 0;
+            if (!hasUserSvt || !hasUserItem || !hasCollection) return false;
+
+            rawContent = text;
+            decodedJson = json;
+            return true;
+        }
+
+        private static string PercentDecodeAscii(string input)
+        {
+            StringBuilder sb = new StringBuilder(input.Length);
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                if (c == '%' && i + 2 < input.Length)
+                {
+                    int hi = HexVal(input[i + 1]);
+                    int lo = HexVal(input[i + 2]);
+                    if (hi >= 0 && lo >= 0)
+                    {
+                        sb.Append((char)((hi << 4) | lo));
+                        i += 2;
+                        continue;
+                    }
+                }
+                if (c != '\r' && c != '\n' && c != ' ' && c != '\t')
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static int HexVal(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        }
+
+        public static string SanitizeTopLoginJson(string json, out int removedCount)
+        {
+            removedCount = 0;
+            JavaScriptSerializer jss = new JavaScriptSerializer();
+            jss.MaxJsonLength = int.MaxValue;
+            object parsed = jss.DeserializeObject(json);
+            Dictionary<string, object> root = parsed as Dictionary<string, object>;
+            if (root == null)
+            {
+                throw new Exception("無法解析 topLogin JSON 進行去敏處理。");
+            }
+
+            if (root.Remove("sign")) removedCount++;
+
+            if (root.ContainsKey("response"))
+            {
+                object[] respArr = root["response"] as object[];
+                if (respArr != null)
+                {
+                    for (int i = 0; i < respArr.Length; i++)
+                    {
+                        Dictionary<string, object> respObj = respArr[i] as Dictionary<string, object>;
+                        if (respObj != null)
+                        {
+                            List<string> toDrop = new List<string>();
+                            foreach (string k in respObj.Keys)
+                            {
+                                if (SensitiveResponseKeys.Contains(k)) toDrop.Add(k);
+                            }
+                            for (int j = 0; j < toDrop.Count; j++)
+                            {
+                                if (respObj.Remove(toDrop[j])) removedCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (root.ContainsKey("cache"))
+            {
+                Dictionary<string, object> cache = root["cache"] as Dictionary<string, object>;
+                if (cache != null && cache.ContainsKey("replaced"))
+                {
+                    Dictionary<string, object> replaced = cache["replaced"] as Dictionary<string, object>;
+                    if (replaced != null)
+                    {
+                        List<string> sectionsToDrop = new List<string>();
+                        foreach (string k in replaced.Keys)
+                        {
+                            if (SensitiveReplacedSections.Contains(k)) sectionsToDrop.Add(k);
+                        }
+                        for (int i = 0; i < sectionsToDrop.Count; i++)
+                        {
+                            if (replaced.Remove(sectionsToDrop[i])) removedCount++;
+                        }
+
+                        if (replaced.ContainsKey("userGame"))
+                        {
+                            object[] ugArr = replaced["userGame"] as object[];
+                            if (ugArr != null)
+                            {
+                                for (int i = 0; i < ugArr.Length; i++)
+                                {
+                                    Dictionary<string, object> ug = ugArr[i] as Dictionary<string, object>;
+                                    if (ug != null)
+                                    {
+                                        List<string> ugDrop = new List<string>();
+                                        foreach (string k in ug.Keys)
+                                        {
+                                            if (SensitiveUserGameKeys.Contains(k)) ugDrop.Add(k);
+                                        }
+                                        for (int j = 0; j < ugDrop.Count; j++)
+                                        {
+                                            if (ug.Remove(ugDrop[j])) removedCount++;
+                                        }
+                                        if (ug.ContainsKey("name"))
+                                        {
+                                            ug["name"] = "Anonymous";
+                                            removedCount++;
+                                        }
+                                        if (ug.ContainsKey("friendCode"))
+                                        {
+                                            ug["friendCode"] = "";
+                                            removedCount++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (replaced.ContainsKey("tblUserGame"))
+                        {
+                            object[] tblArr = replaced["tblUserGame"] as object[];
+                            if (tblArr != null)
+                            {
+                                for (int i = 0; i < tblArr.Length; i++)
+                                {
+                                    Dictionary<string, object> tg = tblArr[i] as Dictionary<string, object>;
+                                    if (tg != null)
+                                    {
+                                        List<string> tgDrop = new List<string>();
+                                        foreach (string k in tg.Keys)
+                                        {
+                                            if (SensitiveUserGameKeys.Contains(k) || k.Equals("name", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                tgDrop.Add(k);
+                                            }
+                                        }
+                                        for (int j = 0; j < tgDrop.Count; j++)
+                                        {
+                                            if (tg.Remove(tgDrop[j])) removedCount++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            StripSensitiveKeysRecursive(root, ref removedCount);
+
+            if (root.ContainsKey("cache"))
+            {
+                Dictionary<string, object> cache2 = root["cache"] as Dictionary<string, object>;
+                if (cache2 != null && cache2.ContainsKey("replaced"))
+                {
+                    Dictionary<string, object> replaced2 = cache2["replaced"] as Dictionary<string, object>;
+                    if (replaced2 != null && replaced2.ContainsKey("userGame"))
+                    {
+                        object[] ugArr2 = replaced2["userGame"] as object[];
+                        if (ugArr2 != null)
+                        {
+                            for (int i = 0; i < ugArr2.Length; i++)
+                            {
+                                Dictionary<string, object> ug2 = ugArr2[i] as Dictionary<string, object>;
+                                if (ug2 != null)
+                                {
+                                    ug2["friendCode"] = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return jss.Serialize(root);
+        }
+
+        private static void StripSensitiveKeysRecursive(object node, ref int removedCount)
+        {
+            Dictionary<string, object> dict = node as Dictionary<string, object>;
+            if (dict != null)
+            {
+                List<string> keysToRemove = new List<string>();
+                foreach (KeyValuePair<string, object> kv in dict)
+                {
+                    if (SensitiveKeysGlobal.Contains(kv.Key))
+                    {
+                        keysToRemove.Add(kv.Key);
+                    }
+                }
+                for (int i = 0; i < keysToRemove.Count; i++)
+                {
+                    if (dict.Remove(keysToRemove[i])) removedCount++;
+                }
+                foreach (KeyValuePair<string, object> kv in dict)
+                {
+                    StripSensitiveKeysRecursive(kv.Value, ref removedCount);
+                }
+                return;
+            }
+
+            object[] arr = node as object[];
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    StripSensitiveKeysRecursive(arr[i], ref removedCount);
+                }
+                return;
+            }
+
+            ArrayList list = node as ArrayList;
+            if (list != null)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    StripSensitiveKeysRecursive(list[i], ref removedCount);
+                }
+            }
+        }
+
+        private static void PopulateSummary(string json, ExportResult res)
+        {
+            try
+            {
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                jss.MaxJsonLength = int.MaxValue;
+                Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(json);
+                if (root != null && root.ContainsKey("cache"))
+                {
+                    Dictionary<string, object> cache = root["cache"] as Dictionary<string, object>;
+                    if (cache != null && cache.ContainsKey("replaced"))
+                    {
+                        Dictionary<string, object> replaced = cache["replaced"] as Dictionary<string, object>;
+                        if (replaced != null)
+                        {
+                            res.ServantCount = GetArrayCount(replaced, "userSvt");
+                            res.ItemCount = GetArrayCount(replaced, "userItem");
+                            res.CollectionCount = GetArrayCount(replaced, "userSvtCollection");
+                            res.CommandCodeCount = GetArrayCount(replaced, "userCommandCode");
+                            res.QuestCount = GetArrayCount(replaced, "userQuest");
+                            ArrayList userGame = replaced.ContainsKey("userGame") ? replaced["userGame"] as ArrayList : null;
+                            if (userGame != null && userGame.Count > 0)
+                            {
+                                Dictionary<string, object> ug = userGame[0] as Dictionary<string, object>;
+                                if (ug != null)
+                                {
+                                    if (ug.ContainsKey("name") && ug["name"] != null) res.MasterName = ug["name"].ToString();
+                                    if (ug.ContainsKey("lv") && ug["lv"] != null) res.MasterLv = ug["lv"].ToString();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static int GetArrayCount(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null || !dict.ContainsKey(key)) return 0;
+            ArrayList arr = dict[key] as ArrayList;
+            if (arr != null) return arr.Count;
+            object[] objArr = dict[key] as object[];
+            if (objArr != null) return objArr.Length;
+            return 0;
+        }
+
+        public void SafeRestoreAll(bool noRelaunch)
+        {
+            lock (_restoreLock)
+            {
+                if (_restored) return;
+                _restored = true;
+            }
+
+            RestoreState st = _activeState;
+            if (st == null && File.Exists(_stateFilePath))
+            {
+                st = LoadState(_stateFilePath);
+            }
+            if (st == null) return;
+
+            EmitLog(LogLevel.Step, "正在自動還原雷電模擬器、憑證與代理設定...");
+
+            string ldConsole = Path.Combine(st.LdPlayerDir, "ldconsole.exe");
+            string adbExe = (!string.IsNullOrEmpty(st.AdbExe) && File.Exists(st.AdbExe))
+                ? st.AdbExe
+                : Path.Combine(st.LdPlayerDir, "adb.exe");
+
+            // 1. Restore Android proxy, ADB reverse, and remove CA cert
+            if (!string.IsNullOrEmpty(st.Serial) && File.Exists(adbExe))
+            {
+                if (st.ChangedProxy)
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(st.OriginalHttpProxy) ||
+                            st.OriginalHttpProxy.Equals("null", StringComparison.OrdinalIgnoreCase) ||
+                            st.OriginalHttpProxy == ":0")
+                        {
+                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy :0", st.Serial), 10000);
+                            RunProcess(adbExe, string.Format("-s {0} shell settings delete global http_proxy", st.Serial), 10000);
+                            EmitLog(LogLevel.Info, "已清除模擬器全域代理設定（還原為無代理）。");
+                        }
+                        else
+                        {
+                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy {1}", st.Serial, st.OriginalHttpProxy), 10000);
+                            EmitLog(LogLevel.Info, "已還原模擬器代理設定為: " + st.OriginalHttpProxy);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog(LogLevel.Warn, "還原模擬器代理時發生問題: " + ex.Message);
+                    }
+                }
+
+                if (st.AddedAdbReverse)
+                {
+                    try
+                    {
+                        RunProcess(adbExe, string.Format("-s {0} reverse --remove tcp:{1}", st.Serial, st.ReversePort), 10000);
+                        EmitLog(LogLevel.Info, "已移除 ADB 通道轉發 (tcp:" + st.ReversePort + ")。");
+                    }
+                    catch { }
+                }
+
+                if (st.InstalledPersistentCert && !string.IsNullOrEmpty(st.InstalledCertFileName) &&
+                    Regex.IsMatch(st.InstalledCertFileName, @"^[0-9a-fA-F]{8}\.0$"))
+                {
+                    try
+                    {
+                        string rmCmd = string.Format(
+                            "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null || true); rm -f /system/etc/security/cacerts/{1}; sync'\"",
+                            st.Serial, st.InstalledCertFileName);
+                        RunProcess(adbExe, rmCmd, 15000);
+
+                        ProcessResult chkGone = RunProcess(adbExe, string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", st.Serial, st.InstalledCertFileName), 10000);
+                        if (chkGone.ExitCode != 0)
+                        {
+                            EmitLog(LogLevel.Info, "已從系統碟移除 Reqable CA 憑證: " + st.InstalledCertFileName);
+                        }
+                        else
+                        {
+                            EmitLog(LogLevel.Warn, "無法確認系統碟憑證 " + st.InstalledCertFileName + " 是否已移除。");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog(LogLevel.Warn, "移除系統碟 Reqable CA 憑證時發生問題: " + ex.Message);
+                    }
+                }
+                else if (st.InstalledTempCert)
+                {
+                    try
+                    {
+                        RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"", st.Serial), 10000);
+                        EmitLog(LogLevel.Info, "已卸載 Reqable 暫時系統憑證掛載 (tmpfs)。");
+                    }
+                    catch { }
+                }
+            }
+            else if (st.InstalledPersistentCert && !string.IsNullOrEmpty(st.InstalledCertFileName))
+            {
+                EmitLog(LogLevel.Warn, "目前無法透過 ADB 連線模擬器，請在模擬器開啟狀態下確認 /system/etc/security/cacerts/" + st.InstalledCertFileName + "。");
+            }
+
+            // 2. Close Reqable if started by us, restore capture_config & Windows system proxy
+            if (st.StartedReqableByUs)
+            {
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName("Reqable");
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        try
+                        {
+                            if (!procs[i].CloseMainWindow())
+                            {
+                                procs[i].Kill();
+                            }
+                            else if (!procs[i].WaitForExit(3000))
+                            {
+                                procs[i].Kill();
+                                procs[i].WaitForExit(2000);
+                            }
+                        }
+                        catch { }
+                    }
+                    if (procs.Length > 0)
+                    {
+                        EmitLog(LogLevel.Info, "已關閉本次自動啟動的 Reqable。");
+                    }
+                }
+                catch { }
+
+                if (st.ChangedReqableProxySystem && !string.IsNullOrEmpty(st.ReqableCaptureConfigPath) && File.Exists(st.ReqableCaptureConfigPath))
+                {
+                    try
+                    {
+                        Thread.Sleep(500);
+                        string cfg = File.ReadAllText(st.ReqableCaptureConfigPath, Encoding.UTF8);
+                        cfg = SetJsonBool(cfg, "proxySystem", st.OriginalReqableProxySystem);
+                        WriteUtf8NoBom(st.ReqableCaptureConfigPath, cfg);
+                        EmitLog(LogLevel.Info, "已還原 Reqable 的 proxySystem 設定為: " + st.OriginalReqableProxySystem.ToString().ToLowerInvariant());
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog(LogLevel.Warn, "還原 Reqable proxySystem 設定失敗: " + ex.Message);
+                    }
+                }
+
+                if (st.SavedWindowsProxy)
+                {
+                    try
+                    {
+                        RestoreWindowsSystemProxy(st.OriginalWindowsProxyEnable, st.OriginalWindowsProxyServer);
+                        EmitLog(LogLevel.Info, "已確認 Windows 系統代理維持原始設定（ProxyEnable=" + st.OriginalWindowsProxyEnable + "）。");
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog(LogLevel.Warn, "還原 Windows 系統代理時發生問題: " + ex.Message);
+                    }
+                }
+            }
+
+            // 3. Restore leidianX.config
+            if (st.ChangedConfig && File.Exists(st.ConfigPath) && File.Exists(ldConsole))
+            {
+                try
+                {
+                    if (IsEmulatorRunning(ldConsole, st.InstanceIndex))
+                    {
+                        EmitLog(LogLevel.Info, "正在關閉雷電模擬器以還原原始 ADB / 系統設定...");
+                        QuitEmulatorAndWait(ldConsole, st.InstanceIndex, 40);
+                    }
+
+                    string cfgText = File.ReadAllText(st.ConfigPath, Encoding.UTF8);
+                    cfgText = SetJsonInt(cfgText, "basicSettings.adbDebug", st.OriginalAdbDebug);
+                    cfgText = SetJsonBool(cfgText, "basicSettings.rootMode", st.OriginalRootMode);
+                    cfgText = SetJsonBool(cfgText, "basicSettings.standaloneSysVmdk", st.OriginalStandaloneSysVmdk);
+                    WriteUtf8NoBom(st.ConfigPath, cfgText);
+
+                    EmitLog(LogLevel.Info, string.Format("已還原 {0}: adbDebug={1}, rootMode={2}, standaloneSysVmdk={3}",
+                        Path.GetFileName(st.ConfigPath),
+                        st.OriginalAdbDebug,
+                        st.OriginalRootMode.ToString().ToLowerInvariant(),
+                        st.OriginalStandaloneSysVmdk.ToString().ToLowerInvariant()));
+
+                    if (st.WasEmulatorRunning && !noRelaunch)
+                    {
+                        EmitLog(LogLevel.Info, "正在重新啟動雷電模擬器以回復原本執行狀態...");
+                        RunProcess(ldConsole, string.Format("launch --index {0}", st.InstanceIndex), 15000);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    EmitLog(LogLevel.Error, "還原模擬器設定檔失敗: " + ex.Message + "（可稍後點擊「手動還原」重試）");
+                    return;
+                }
+            }
+
+            try
+            {
+                if (File.Exists(_stateFilePath)) File.Delete(_stateFilePath);
+            }
+            catch { }
+
+            EmitLog(LogLevel.Success, "所有設定已還原完成！");
+        }
+
+        private void SleepCancellable(int totalMs)
+        {
+            int elapsed = 0;
+            while (elapsed < totalMs)
+            {
+                CheckCancelled();
+                int step = Math.Min(150, totalMs - elapsed);
+                Thread.Sleep(step);
+                elapsed += step;
+            }
+        }
+
+        private string DetectFgoPackage(string adbExe, string serial, FgoServer server, string explicitPkg)
+        {
+            if (!string.IsNullOrEmpty(explicitPkg)) return explicitPkg;
+
+            ProcessResult res = RunProcess(adbExe, string.Format("-s {0} shell pm list packages", serial), 15000);
+            string output = res.StdOut ?? "";
+            string[] candidates = GetServerPackages(server);
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                // Exact line match so com.aniplex.fategrandorder does not accidentally match .en or .tw
+                if (Regex.IsMatch(output, @"^package:" + Regex.Escape(candidates[i]) + @"\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase))
+                {
+                    return candidates[i];
+                }
+            }
+            return null;
+        }
+
+        private string WaitForEmulatorAdbAndBoot(string adbExe, int index, int timeoutSec)
+        {
+            string expectedEmulatorSerial = "emulator-" + (5554 + index * 2);
+            string expectedTcpSerial = "127.0.0.1:" + (5555 + index * 2);
+            DateTime deadline = DateTime.Now.AddSeconds(timeoutSec);
+            string selectedSerial = null;
+
+            EmitLog(LogLevel.Info, "等待模擬器開機與 ADB 就緒...");
+            while (DateTime.Now < deadline)
+            {
+                CheckCancelled();
+                ProcessResult devs = RunProcess(adbExe, "devices", 10000);
+                string txt = devs.StdOut ?? "";
+                if (txt.IndexOf(expectedEmulatorSerial + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    selectedSerial = expectedEmulatorSerial;
+                }
+                else if (txt.IndexOf(expectedTcpSerial + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    selectedSerial = expectedTcpSerial;
+                }
+                else
+                {
+                    RunProcess(adbExe, "connect " + expectedTcpSerial, 5000);
+                }
+
+                if (!string.IsNullOrEmpty(selectedSerial))
+                {
+                    ProcessResult boot = RunProcess(adbExe, string.Format("-s {0} shell getprop sys.boot_completed", selectedSerial), 8000);
+                    if (boot.ExitCode == 0 && (boot.StdOut ?? "").Trim() == "1")
+                    {
+                        return selectedSerial;
+                    }
+                }
+                SleepCancellable(2000);
+            }
+
+            throw new Exception("等待雷電模擬器開機或 ADB 連線逾時 (" + timeoutSec + " 秒)。");
+        }
+
+        private static bool IsEmulatorRunning(string ldConsole, int index)
+        {
+            ProcessResult res = RunProcess(ldConsole, string.Format("isrunning --index {0}", index), 10000);
+            return (res.StdOut ?? "").Trim().Equals("running", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void QuitEmulatorAndWait(string ldConsole, int index, int timeoutSec)
+        {
+            RunProcess(ldConsole, string.Format("quit --index {0}", index), 15000);
+            DateTime deadline = DateTime.Now.AddSeconds(timeoutSec);
+            while (DateTime.Now < deadline)
+            {
+                if (!IsEmulatorRunning(ldConsole, index))
+                {
+                    Thread.Sleep(1500);
+                    return;
+                }
+                Thread.Sleep(1000);
+            }
+            throw new Exception("關閉雷電模擬器逾時。");
+        }
+
+        public static string FindLdPlayerDir(string explicitDir)
+        {
+            if (!string.IsNullOrEmpty(explicitDir) && File.Exists(Path.Combine(explicitDir, "ldconsole.exe")))
+            {
+                return explicitDir;
+            }
+
+            // 1. Running dnplayer process
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("dnplayer");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        string p = procs[i].MainModule.FileName;
+                        string d = Path.GetDirectoryName(p);
+                        if (!string.IsNullOrEmpty(d) && File.Exists(Path.Combine(d, "ldconsole.exe")))
+                        {
+                            return d;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            // 2. Windows Registry (LDPlayer keys + Uninstall entries)
+            string regDir = FindLdPlayerFromRegistry();
+            if (!string.IsNullOrEmpty(regDir)) return regDir;
+
+            // 3. Scan all fixed local drives for common LDPlayer directories
+            string[] subPaths = new string[]
+            {
+                "LDPlayer\\LDPlayer9",
+                "LDPlayer9",
+                "LDPlayer\\LDPlayer4.0",
+                "LDPlayer\\LDPlayer4",
+                "leidian\\LDPlayer9",
+                "ChangZhi\\dnplayer2",
+                "Program Files\\LDPlayer\\LDPlayer9",
+                "Program Files\\LDPlayer9"
+            };
+            try
+            {
+                DriveInfo[] drives = DriveInfo.GetDrives();
+                for (int d = 0; d < drives.Length; d++)
+                {
+                    if (drives[d].DriveType != DriveType.Fixed || !drives[d].IsReady) continue;
+                    string root = drives[d].RootDirectory.FullName;
+                    for (int s = 0; s < subPaths.Length; s++)
+                    {
+                        string candidate = Path.Combine(root, subPaths[s]);
+                        if (File.Exists(Path.Combine(candidate, "ldconsole.exe")))
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string FindLdPlayerFromRegistry()
+        {
+            // Direct LDPlayer registry keys
+            RegistryKey[] directRoots = new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine };
+            string[] directKeys = new string[]
+            {
+                @"Software\leidian\LDPlayer9",
+                @"Software\leidian\LDPlayer",
+                @"Software\ChangZhi\dnplayer",
+                @"Software\XuanZhi\LDPlayer9"
+            };
+            for (int r = 0; r < directRoots.Length; r++)
+            {
+                for (int k = 0; k < directKeys.Length; k++)
+                {
+                    try
+                    {
+                        using (RegistryKey key = directRoots[r].OpenSubKey(directKeys[k], false))
+                        {
+                            if (key == null) continue;
+                            object val = key.GetValue("InstallDir") ?? key.GetValue("InstallLocation");
+                            if (val != null)
+                            {
+                                string dir = val.ToString().Trim().Trim('"');
+                                if (File.Exists(Path.Combine(dir, "ldconsole.exe"))) return dir;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // Standard Windows Uninstall registry hives
+            string uninstallHit = SearchUninstallRegistry(
+                new string[] { "LDPlayer", "雷電", "雷电" },
+                delegate(string dir) { return File.Exists(Path.Combine(dir, "ldconsole.exe")) ? dir : null; });
+            return uninstallHit;
+        }
+
+        public static string FindReqableExe(string explicitExe)
+        {
+            if (!string.IsNullOrEmpty(explicitExe) && File.Exists(explicitExe)) return explicitExe;
+
+            // 1. Running Reqable process
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("Reqable");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try
+                    {
+                        string p = procs[i].MainModule.FileName;
+                        if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            // 2. Windows Uninstall Registry
+            string regExe = SearchUninstallRegistry(
+                new string[] { "Reqable" },
+                delegate(string dir)
+                {
+                    string exe = Path.Combine(dir, "Reqable.exe");
+                    return File.Exists(exe) ? exe : null;
+                });
+            if (!string.IsNullOrEmpty(regExe)) return regExe;
+
+            // 3. Common paths across standard directories & all fixed drives
+            List<string> candidates = new List<string>();
+            candidates.Add(@"C:\Program Files\Reqable\Reqable.exe");
+            candidates.Add(@"C:\Program Files (x86)\Reqable\Reqable.exe");
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Reqable\Reqable.exe"));
+
+            try
+            {
+                DriveInfo[] drives = DriveInfo.GetDrives();
+                for (int d = 0; d < drives.Length; d++)
+                {
+                    if (drives[d].DriveType != DriveType.Fixed || !drives[d].IsReady) continue;
+                    string root = drives[d].RootDirectory.FullName;
+                    candidates.Add(Path.Combine(root, @"Program Files\Reqable\Reqable.exe"));
+                    candidates.Add(Path.Combine(root, @"Reqable\Reqable.exe"));
+                }
+            }
+            catch { }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (File.Exists(candidates[i])) return candidates[i];
+            }
+            return null;
+        }
+
+        private static string SearchUninstallRegistry(string[] keywords, Func<string, string> dirValidator)
+        {
+            RegistryKey[] roots = new RegistryKey[] { Registry.LocalMachine, Registry.CurrentUser };
+            string[] uninstallPaths = new string[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+
+            for (int r = 0; r < roots.Length; r++)
+            {
+                for (int p = 0; p < uninstallPaths.Length; p++)
+                {
+                    try
+                    {
+                        using (RegistryKey baseKey = roots[r].OpenSubKey(uninstallPaths[p], false))
+                        {
+                            if (baseKey == null) continue;
+                            string[] subNames = baseKey.GetSubKeyNames();
+                            for (int i = 0; i < subNames.Length; i++)
+                            {
+                                try
+                                {
+                                    using (RegistryKey sub = baseKey.OpenSubKey(subNames[i], false))
+                                    {
+                                        if (sub == null) continue;
+                                        string dispName = (sub.GetValue("DisplayName") ?? "").ToString();
+                                        bool matched = false;
+                                        for (int k = 0; k < keywords.Length; k++)
+                                        {
+                                            if (dispName.IndexOf(keywords[k], StringComparison.OrdinalIgnoreCase) >= 0)
+                                            {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!matched) continue;
+
+                                        string[] valNames = new string[] { "InstallLocation", "DisplayIcon", "UninstallString" };
+                                        for (int v = 0; v < valNames.Length; v++)
+                                        {
+                                            object rawVal = sub.GetValue(valNames[v]);
+                                            if (rawVal == null) continue;
+                                            string candidate = rawVal.ToString().Trim();
+                                            // Strip quotes and trailing ",0" icon index
+                                            if (candidate.StartsWith("\""))
+                                            {
+                                                int endQ = candidate.IndexOf('"', 1);
+                                                if (endQ > 1) candidate = candidate.Substring(1, endQ - 1);
+                                            }
+                                            int commaIdx = candidate.IndexOf(',');
+                                            if (commaIdx > 0) candidate = candidate.Substring(0, commaIdx);
+                                            candidate = candidate.Trim().Trim('"');
+
+                                            string dir = Directory.Exists(candidate) ? candidate : Path.GetDirectoryName(candidate);
+                                            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                                            {
+                                                string found = dirValidator(dir);
+                                                if (!string.IsNullOrEmpty(found)) return found;
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static string FindPreferredAdbExe(string ldDir, string reqablePrefsPath)
+        {
+            try
+            {
+                if (File.Exists(reqablePrefsPath))
+                {
+                    string txt = File.ReadAllText(reqablePrefsPath, Encoding.UTF8);
+                    Match m = Regex.Match(txt, @"adbHome\\"":\\""([^\\""]+(?:\\\\[^\\""]+)*)\\""");
+                    if (m.Success)
+                    {
+                        string adbHome = m.Groups[1].Value.Replace(@"\\", @"\");
+                        string candidate = Path.Combine(adbHome, "adb.exe");
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+            }
+            catch { }
+
+            string commonPlatformTools = @"C:\platform-tools\adb.exe";
+            if (File.Exists(commonPlatformTools)) return commonPlatformTools;
+
+            return Path.Combine(ldDir, "adb.exe");
+        }
+
+        private static string ResolveProxyHost(string explicitHost, string reqableDataDir)
+        {
+            if (!string.IsNullOrEmpty(explicitHost)) return explicitHost.Trim();
+
+            try
+            {
+                using (Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, 0))
+                {
+                    sock.Connect("8.8.8.8", 53);
+                    IPEndPoint ep = sock.LocalEndPoint as IPEndPoint;
+                    if (ep != null && ep.Address != null && !IPAddress.IsLoopback(ep.Address))
+                    {
+                        return ep.Address.ToString();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string logDir = Path.Combine(reqableDataDir, "log");
+                if (Directory.Exists(logDir))
+                {
+                    string[] logs = Directory.GetFiles(logDir, "*.log");
+                    Array.Sort(logs);
+                    if (logs.Length > 0)
+                    {
+                        string txt = File.ReadAllText(logs[logs.Length - 1], Encoding.UTF8);
+                        MatchCollection mc = Regex.Matches(txt, @"Local IP:\s*(\d+\.\d+\.\d+\.\d+)");
+                        if (mc.Count > 0) return mc[mc.Count - 1].Groups[1].Value;
+                    }
+                }
+            }
+            catch { }
+
+            return "127.0.0.1";
+        }
+
+        private static int ReadReqableProxyPort(string captureConfigPath, int defaultPort)
+        {
+            try
+            {
+                if (File.Exists(captureConfigPath))
+                {
+                    string txt = File.ReadAllText(captureConfigPath, Encoding.UTF8);
+                    Match m = Regex.Match(txt, "\"proxyPort\"\\s*:\\s*(\\d+)");
+                    int port;
+                    if (m.Success && int.TryParse(m.Groups[1].Value, out port) && port > 0 && port < 65536)
+                    {
+                        return port;
+                    }
+                }
+            }
+            catch { }
+            return defaultPort;
+        }
+
+        private static string ComputeAndroidCertHashOld(string certPath)
+        {
+            X509Certificate2 cert = new X509Certificate2(certPath);
+            using (MD5 md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(cert.SubjectName.RawData);
+                return string.Format("{0:x2}{1:x2}{2:x2}{3:x2}", hash[3], hash[2], hash[1], hash[0]);
+            }
+        }
+
+        private static bool IsTcpPortListening(int port)
+        {
+            try
+            {
+                IPGlobalProperties props = IPGlobalProperties.GetIPGlobalProperties();
+                IPEndPoint[] listeners = props.GetActiveTcpListeners();
+                for (int i = 0; i < listeners.Length; i++)
+                {
+                    if (listeners[i].Port == port) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static int ReadJsonInt(string json, string key, int defaultVal)
+        {
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+)");
+            int val;
+            if (m.Success && int.TryParse(m.Groups[1].Value, out val)) return val;
+            return defaultVal;
+        }
+
+        private static bool ReadJsonBool(string json, string key, bool defaultVal)
+        {
+            Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            if (m.Success) return m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            return defaultVal;
+        }
+
+        private static string SetJsonInt(string json, string key, int value)
+        {
+            string pattern = "(\"" + Regex.Escape(key) + "\"\\s*:\\s*)(-?\\d+)";
+            if (Regex.IsMatch(json, pattern))
+            {
+                return Regex.Replace(json, pattern, "${1}" + value.ToString());
+            }
+            int idx = json.LastIndexOf('}');
+            if (idx > 0)
+            {
+                return json.Substring(0, idx).TrimEnd() + ",\r\n    \"" + key + "\": " + value + "\r\n}";
+            }
+            return json;
+        }
+
+        private static string SetJsonBool(string json, string key, bool value)
+        {
+            string v = value ? "true" : "false";
+            string pattern = "(\"" + Regex.Escape(key) + "\"\\s*:\\s*)(true|false)";
+            if (Regex.IsMatch(json, pattern, RegexOptions.IgnoreCase))
+            {
+                return Regex.Replace(json, pattern, "${1}" + v, RegexOptions.IgnoreCase);
+            }
+            int idx = json.LastIndexOf('}');
+            if (idx > 0)
+            {
+                return json.Substring(0, idx).TrimEnd() + ",\r\n    \"" + key + "\": " + v + "\r\n}";
+            }
+            return json;
+        }
+
+        private static void ReadWindowsSystemProxy(out int proxyEnable, out string proxyServer)
+        {
+            proxyEnable = 0;
+            proxyServer = "";
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(WinInetRegSubKey, false))
+                {
+                    if (key != null)
+                    {
+                        object en = key.GetValue("ProxyEnable");
+                        if (en != null) proxyEnable = Convert.ToInt32(en);
+                        object sv = key.GetValue("ProxyServer");
+                        if (sv != null) proxyServer = sv.ToString();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RestoreWindowsSystemProxy(int proxyEnable, string proxyServer)
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(WinInetRegSubKey, true))
+            {
+                if (key != null)
+                {
+                    key.SetValue("ProxyEnable", proxyEnable, RegistryValueKind.DWord);
+                    if (proxyServer != null)
+                    {
+                        key.SetValue("ProxyServer", proxyServer, RegistryValueKind.String);
+                    }
+                }
+            }
+            InternetSetOption(IntPtr.Zero, INTERNET_OPTION_SETTINGS_CHANGED, IntPtr.Zero, 0);
+            InternetSetOption(IntPtr.Zero, INTERNET_OPTION_REFRESH, IntPtr.Zero, 0);
+        }
+
+        private static void SaveState(string path, RestoreState state)
+        {
+            JavaScriptSerializer jss = new JavaScriptSerializer();
+            WriteUtf8NoBom(path, jss.Serialize(state));
+        }
+
+        private static RestoreState LoadState(string path)
+        {
+            try
+            {
+                string txt = File.ReadAllText(path, Encoding.UTF8);
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                return jss.Deserialize<RestoreState>(txt);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string TryReadTextShared(string path, int maxBytes)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int toRead = (int)Math.Min(maxBytes, fs.Length);
+                    byte[] buf = new byte[toRead];
+                    int n = fs.Read(buf, 0, toRead);
+                    return Encoding.UTF8.GetString(buf, 0, n);
+                }
+            }
+            catch { return null; }
+        }
+
+        private static byte[] TryReadAllBytesShared(string path)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    fs.CopyTo(ms);
+                    return ms.ToArray();
+                }
+            }
+            catch { return null; }
+        }
+
+        private static void WriteUtf8NoBom(string path, string content)
+        {
+            File.WriteAllText(path, content, new UTF8Encoding(false));
+        }
+
+        private static byte[] RunProcessBytes(string fileName, string arguments, int timeoutMs)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = fileName;
+            psi.Arguments = arguments;
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.CreateNoWindow = true;
+
+            using (Process proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.Start();
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    Thread reader = new Thread(delegate()
+                    {
+                        try { proc.StandardOutput.BaseStream.CopyTo(ms); } catch { }
+                    });
+                    reader.IsBackground = true;
+                    reader.Start();
+
+                    if (!proc.WaitForExit(timeoutMs))
+                    {
+                        try { proc.Kill(); } catch { }
+                        return null;
+                    }
+                    reader.Join(1500);
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        private static ProcessResult RunProcess(string fileName, string arguments, int timeoutMs)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = fileName;
+            psi.Arguments = arguments;
+            psi.UseShellExecute = false;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.CreateNoWindow = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+
+            using (Process proc = new Process())
+            {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) stdout.AppendLine(e.Data);
+                };
+                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) stderr.AppendLine(e.Data);
+                };
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                if (!proc.WaitForExit(timeoutMs))
+                {
+                    try { proc.Kill(); } catch { }
+                    ProcessResult timeoutRes = new ProcessResult();
+                    timeoutRes.ExitCode = -1;
+                    timeoutRes.StdOut = stdout.ToString();
+                    timeoutRes.StdErr = "Command timed out: " + fileName + " " + arguments;
+                    return timeoutRes;
+                }
+                proc.WaitForExit();
+
+                ProcessResult res = new ProcessResult();
+                res.ExitCode = proc.ExitCode;
+                res.StdOut = stdout.ToString();
+                res.StdErr = stderr.ToString();
+                return res;
+            }
+        }
+    }
+}

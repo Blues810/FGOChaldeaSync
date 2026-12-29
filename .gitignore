@@ -1,0 +1,16 @@
+# Private signing key (NEVER commit!)
+*.snk
+
+# Local user settings & runtime state
+gui_settings.json
+restore_state.json
+
+# Exported personal FGO account data
+exports/
+*.txt
+*.json
+
+# Compiled binaries & release archives (upload to GitHub Releases instead)
+*.exe
+*.zip
+*.pdb
