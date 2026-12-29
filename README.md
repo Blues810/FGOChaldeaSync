@@ -2,8 +2,6 @@
 
 **FGO → Chaldea 資料自動匯出工具**
 
-- **作者**：Blues
-
 本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
 
 > **前置環境需求**：電腦需先安裝 **雷電模擬器 (LDPlayer)**（官網下載：https://tw.ldplayer.net/ ）與 **Reqable**（官網下載：https://reqable.com/download ）。程式啟動時會自動偵測兩者，若找不到會提示官網下載網址或讓你手動指定安裝路徑。
