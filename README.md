@@ -81,7 +81,7 @@
 - **Chaldea 官方 HTTPS 抓包匯入教學**：https://docs.chaldea.center/zh/guide/import_https/
 
 1. 開啟 **Chaldea**，確認上方選擇的帳號與你的 FGO 伺服器一致（例如 **繁中服 TW**）。
-2. 點選首頁 **「匯入 (Import)」** → **「HTTPS 監聽」** → 右上角 **「從檔案匯入」**。
+2. 點選首頁 **「導入」** → **「Https監聽」** → 右上角 **檔案導入圖示**。
 3. 選擇剛剛匯出的檔案：
    - 去敏模式：`latest_tw_toplogin_sanitized.json`（其他服則為 `latest_<伺服器代號>_toplogin_sanitized.json`）
    - 完整模式：`latest_tw_toplogin_chaldea.txt`
