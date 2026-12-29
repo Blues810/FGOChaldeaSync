@@ -35,3 +35,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "編譯失敗 (ExitCode=$LASTEXITCODE)"
 }
 Write-Host "編譯成功 (Windows GUI): $out" -ForegroundColor Green
+
+$sha256 = (Get-FileHash -Path $out -Algorithm SHA256).Hash
+Write-Host "SHA-256 (FGOChaldeaSync.exe): $sha256" -ForegroundColor Cyan

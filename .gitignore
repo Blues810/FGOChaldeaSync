@@ -14,3 +14,6 @@ exports/
 *.exe
 *.zip
 *.pdb
+
+# Local release automation script
+release_prepare.ps1

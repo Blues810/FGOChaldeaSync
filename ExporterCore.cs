@@ -503,8 +503,15 @@ namespace FgoTwChaldeaExporter
 
                 // Wait for ADB & Android boot
                 string serial = WaitForEmulatorAdbAndBoot(adbExe, opts.InstanceIndex, 90);
-                state.Serial = serial;
-                SaveState(_stateFilePath, state);
+                if (!string.IsNullOrEmpty(serial))
+                {
+                    state.Serial = serial;
+                    SaveState(_stateFilePath, state);
+                }
+                else
+                {
+                    serial = state.Serial;
+                }
                 EmitLog(LogLevel.Info, "ADB 已連線至模擬器: " + serial);
                 CheckCancelled();
 
@@ -785,31 +792,71 @@ namespace FgoTwChaldeaExporter
             CheckCancelled();
             EmitLog(LogLevel.Info, "正在啟用模擬器系統碟可寫入 (standaloneSysVmdk) 並重啟...");
             QuitEmulatorAndWait(ldConsole, state.InstanceIndex, 40);
+
+            // Persist intent in restore_state.json BEFORE editing leidianX.config so even a mid-write/mid-reboot cancel restores standaloneSysVmdk
+            state.ChangedConfig = true;
+            state.InstalledCertFileName = certFileName;
+            SaveState(_stateFilePath, state);
+
             string cfgText = File.ReadAllText(configPath, Encoding.UTF8);
             cfgText = SetJsonBool(cfgText, "basicSettings.standaloneSysVmdk", true);
             WriteUtf8NoBom(configPath, cfgText);
-            state.ChangedConfig = true;
-            SaveState(_stateFilePath, state);
 
+            CheckCancelled();
             RunProcess(ldConsole, string.Format("launch --index {0}", state.InstanceIndex), 15000);
             string newSerial = WaitForEmulatorAdbAndBoot(adbExe, state.InstanceIndex, 90);
-            state.Serial = newSerial;
+            if (!string.IsNullOrEmpty(newSerial))
+            {
+                state.Serial = newSerial;
+                SaveState(_stateFilePath, state);
+            }
+            else
+            {
+                newSerial = state.Serial;
+            }
+
+            if (string.IsNullOrEmpty(newSerial))
+            {
+                EmitLog(LogLevel.Error, "系統碟可寫入模式重啟後無法取得有效 ADB 序列號。");
+                return false;
+            }
+
+            CheckCancelled();
+            // Record persistent cert state BEFORE pushing/copying to /system so any mid-operation cancel still attempts cleanup on restore
+            state.InstalledPersistentCert = true;
+            state.InstalledCertFileName = certFileName;
             SaveState(_stateFilePath, state);
 
-            RunProcess(adbExe, string.Format("-s {0} push \"{1}\" {2}", newSerial, reqableCertPath, remoteTmpCert), 15000);
+            ProcessResult pushRes2 = RunProcess(adbExe, string.Format("-s {0} push \"{1}\" {2}", newSerial, reqableCertPath, remoteTmpCert), 15000);
+            if (pushRes2.ExitCode != 0)
+            {
+                // Cert was never pushed/copied to /system, clear persistent flag to avoid false alarm
+                state.InstalledPersistentCert = false;
+                SaveState(_stateFilePath, state);
+                EmitLog(LogLevel.Error, "系統碟可寫入模式下推送憑證失敗: " + pushRes2.StdErr);
+                return false;
+            }
+
             string rwCmd = string.Format(
-                "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null) && cp {1} /system/etc/security/cacerts/{2} && chown root:root /system/etc/security/cacerts/{2} && chmod 644 /system/etc/security/cacerts/{2} && chcon u:object_r:system_file:s0 /system/etc/security/cacerts/{2} 2>/dev/null || true; rm -f {1}'\"",
+                "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null) && cp {1} /system/etc/security/cacerts/{2} && chown root:root /system/etc/security/cacerts/{2} && chmod 644 /system/etc/security/cacerts/{2} && (chcon u:object_r:system_file:s0 /system/etc/security/cacerts/{2} 2>/dev/null || true) && sync; rm -f {1}'\"",
                 newSerial, remoteTmpCert, certFileName);
             RunProcess(adbExe, rwCmd, 15000);
 
-            ProcessResult verify2 = RunProcess(adbExe, string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", newSerial, certFileName), 10000);
-            bool ok2 = verify2.ExitCode == 0 && verify2.StdOut != null && verify2.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0;
+            ProcessResult verify2 = RunProcess(
+                adbExe,
+                string.Format("-s {0} shell \"if [ -e /system/etc/security/cacerts/{1} ]; then echo EXISTS; else echo NOT_FOUND; fi\"", newSerial, certFileName),
+                10000);
+            string v2Out = verify2.StdOut ?? "";
+            bool ok2 = verify2.ExitCode == 0 && v2Out.IndexOf("EXISTS", StringComparison.Ordinal) >= 0;
             if (ok2)
             {
-                state.InstalledPersistentCert = true;
-                state.InstalledCertFileName = certFileName;
-                SaveState(_stateFilePath, state);
                 EmitLog(LogLevel.Info, "已寫入系統碟 CA 憑證 (" + certFileName + ")，將於匯出結束還原時自動刪除。");
+            }
+            else if (verify2.ExitCode == 0 && v2Out.IndexOf("NOT_FOUND", StringComparison.Ordinal) >= 0)
+            {
+                // Confirmed cert was never written to /system; avoid leaving a false persistent-cert flag
+                state.InstalledPersistentCert = false;
+                SaveState(_stateFilePath, state);
             }
             return ok2;
         }
@@ -1388,27 +1435,18 @@ namespace FgoTwChaldeaExporter
 
             if (root.Remove("sign")) removedCount++;
 
-            if (root.ContainsKey("response"))
+            List<Dictionary<string, object>> respList = GetDictArray(root, "response");
+            for (int i = 0; i < respList.Count; i++)
             {
-                object[] respArr = root["response"] as object[];
-                if (respArr != null)
+                Dictionary<string, object> respObj = respList[i];
+                List<string> toDrop = new List<string>();
+                foreach (string k in respObj.Keys)
                 {
-                    for (int i = 0; i < respArr.Length; i++)
-                    {
-                        Dictionary<string, object> respObj = respArr[i] as Dictionary<string, object>;
-                        if (respObj != null)
-                        {
-                            List<string> toDrop = new List<string>();
-                            foreach (string k in respObj.Keys)
-                            {
-                                if (SensitiveResponseKeys.Contains(k)) toDrop.Add(k);
-                            }
-                            for (int j = 0; j < toDrop.Count; j++)
-                            {
-                                if (respObj.Remove(toDrop[j])) removedCount++;
-                            }
-                        }
-                    }
+                    if (SensitiveResponseKeys.Contains(k)) toDrop.Add(k);
+                }
+                for (int j = 0; j < toDrop.Count; j++)
+                {
+                    if (respObj.Remove(toDrop[j])) removedCount++;
                 }
             }
 
@@ -1430,64 +1468,46 @@ namespace FgoTwChaldeaExporter
                             if (replaced.Remove(sectionsToDrop[i])) removedCount++;
                         }
 
-                        if (replaced.ContainsKey("userGame"))
+                        List<Dictionary<string, object>> ugList = GetDictArray(replaced, "userGame");
+                        for (int i = 0; i < ugList.Count; i++)
                         {
-                            object[] ugArr = replaced["userGame"] as object[];
-                            if (ugArr != null)
+                            Dictionary<string, object> ug = ugList[i];
+                            List<string> ugDrop = new List<string>();
+                            foreach (string k in ug.Keys)
                             {
-                                for (int i = 0; i < ugArr.Length; i++)
-                                {
-                                    Dictionary<string, object> ug = ugArr[i] as Dictionary<string, object>;
-                                    if (ug != null)
-                                    {
-                                        List<string> ugDrop = new List<string>();
-                                        foreach (string k in ug.Keys)
-                                        {
-                                            if (SensitiveUserGameKeys.Contains(k)) ugDrop.Add(k);
-                                        }
-                                        for (int j = 0; j < ugDrop.Count; j++)
-                                        {
-                                            if (ug.Remove(ugDrop[j])) removedCount++;
-                                        }
-                                        if (ug.ContainsKey("name"))
-                                        {
-                                            ug["name"] = "Anonymous";
-                                            removedCount++;
-                                        }
-                                        if (ug.ContainsKey("friendCode"))
-                                        {
-                                            ug["friendCode"] = "";
-                                            removedCount++;
-                                        }
-                                    }
-                                }
+                                if (SensitiveUserGameKeys.Contains(k)) ugDrop.Add(k);
+                            }
+                            for (int j = 0; j < ugDrop.Count; j++)
+                            {
+                                if (ug.Remove(ugDrop[j])) removedCount++;
+                            }
+                            if (ug.ContainsKey("name"))
+                            {
+                                ug["name"] = "Anonymous";
+                                removedCount++;
+                            }
+                            if (ug.ContainsKey("friendCode"))
+                            {
+                                ug["friendCode"] = "";
+                                removedCount++;
                             }
                         }
 
-                        if (replaced.ContainsKey("tblUserGame"))
+                        List<Dictionary<string, object>> tblList = GetDictArray(replaced, "tblUserGame");
+                        for (int i = 0; i < tblList.Count; i++)
                         {
-                            object[] tblArr = replaced["tblUserGame"] as object[];
-                            if (tblArr != null)
+                            Dictionary<string, object> tg = tblList[i];
+                            List<string> tgDrop = new List<string>();
+                            foreach (string k in tg.Keys)
                             {
-                                for (int i = 0; i < tblArr.Length; i++)
+                                if (SensitiveUserGameKeys.Contains(k) || k.Equals("name", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    Dictionary<string, object> tg = tblArr[i] as Dictionary<string, object>;
-                                    if (tg != null)
-                                    {
-                                        List<string> tgDrop = new List<string>();
-                                        foreach (string k in tg.Keys)
-                                        {
-                                            if (SensitiveUserGameKeys.Contains(k) || k.Equals("name", StringComparison.OrdinalIgnoreCase))
-                                            {
-                                                tgDrop.Add(k);
-                                            }
-                                        }
-                                        for (int j = 0; j < tgDrop.Count; j++)
-                                        {
-                                            if (tg.Remove(tgDrop[j])) removedCount++;
-                                        }
-                                    }
+                                    tgDrop.Add(k);
                                 }
+                            }
+                            for (int j = 0; j < tgDrop.Count; j++)
+                            {
+                                if (tg.Remove(tgDrop[j])) removedCount++;
                             }
                         }
                     }
@@ -1502,25 +1522,38 @@ namespace FgoTwChaldeaExporter
                 if (cache2 != null && cache2.ContainsKey("replaced"))
                 {
                     Dictionary<string, object> replaced2 = cache2["replaced"] as Dictionary<string, object>;
-                    if (replaced2 != null && replaced2.ContainsKey("userGame"))
+                    if (replaced2 != null)
                     {
-                        object[] ugArr2 = replaced2["userGame"] as object[];
-                        if (ugArr2 != null)
+                        List<Dictionary<string, object>> ugList2 = GetDictArray(replaced2, "userGame");
+                        for (int i = 0; i < ugList2.Count; i++)
                         {
-                            for (int i = 0; i < ugArr2.Length; i++)
-                            {
-                                Dictionary<string, object> ug2 = ugArr2[i] as Dictionary<string, object>;
-                                if (ug2 != null)
-                                {
-                                    ug2["friendCode"] = "";
-                                }
-                            }
+                            ugList2[i]["friendCode"] = "";
                         }
                     }
                 }
             }
 
             return jss.Serialize(root);
+        }
+
+        private static IList AsJsonArray(object value)
+        {
+            if (value == null) return null;
+            return value as IList;
+        }
+
+        private static List<Dictionary<string, object>> GetDictArray(Dictionary<string, object> dict, string key)
+        {
+            List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+            if (dict == null || string.IsNullOrEmpty(key) || !dict.ContainsKey(key)) return result;
+            IList list = AsJsonArray(dict[key]);
+            if (list == null) return result;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Dictionary<string, object> item = list[i] as Dictionary<string, object>;
+                if (item != null) result.Add(item);
+            }
+            return result;
         }
 
         private static void StripSensitiveKeysRecursive(object node, ref int removedCount)
@@ -1547,17 +1580,7 @@ namespace FgoTwChaldeaExporter
                 return;
             }
 
-            object[] arr = node as object[];
-            if (arr != null)
-            {
-                for (int i = 0; i < arr.Length; i++)
-                {
-                    StripSensitiveKeysRecursive(arr[i], ref removedCount);
-                }
-                return;
-            }
-
-            ArrayList list = node as ArrayList;
+            IList list = AsJsonArray(node);
             if (list != null)
             {
                 for (int i = 0; i < list.Count; i++)
@@ -1587,15 +1610,12 @@ namespace FgoTwChaldeaExporter
                             res.CollectionCount = GetArrayCount(replaced, "userSvtCollection");
                             res.CommandCodeCount = GetArrayCount(replaced, "userCommandCode");
                             res.QuestCount = GetArrayCount(replaced, "userQuest");
-                            ArrayList userGame = replaced.ContainsKey("userGame") ? replaced["userGame"] as ArrayList : null;
-                            if (userGame != null && userGame.Count > 0)
+                            List<Dictionary<string, object>> userGameList = GetDictArray(replaced, "userGame");
+                            if (userGameList.Count > 0)
                             {
-                                Dictionary<string, object> ug = userGame[0] as Dictionary<string, object>;
-                                if (ug != null)
-                                {
-                                    if (ug.ContainsKey("name") && ug["name"] != null) res.MasterName = ug["name"].ToString();
-                                    if (ug.ContainsKey("lv") && ug["lv"] != null) res.MasterLv = ug["lv"].ToString();
-                                }
+                                Dictionary<string, object> ug = userGameList[0];
+                                if (ug.ContainsKey("name") && ug["name"] != null) res.MasterName = ug["name"].ToString();
+                                if (ug.ContainsKey("lv") && ug["lv"] != null) res.MasterLv = ug["lv"].ToString();
                             }
                         }
                     }
@@ -1607,11 +1627,8 @@ namespace FgoTwChaldeaExporter
         private static int GetArrayCount(Dictionary<string, object> dict, string key)
         {
             if (dict == null || !dict.ContainsKey(key)) return 0;
-            ArrayList arr = dict[key] as ArrayList;
-            if (arr != null) return arr.Count;
-            object[] objArr = dict[key] as object[];
-            if (objArr != null) return objArr.Length;
-            return 0;
+            IList list = AsJsonArray(dict[key]);
+            return list != null ? list.Count : 0;
         }
 
         public void SafeRestoreAll(bool noRelaunch)
@@ -1637,7 +1654,26 @@ namespace FgoTwChaldeaExporter
                 : Path.Combine(st.LdPlayerDir, "adb.exe");
 
             // 1. Restore Android proxy, ADB reverse, and remove CA cert
-            if (!string.IsNullOrEmpty(st.Serial) && File.Exists(adbExe))
+            bool persistentCertPending = st.InstalledPersistentCert &&
+                                         !string.IsNullOrEmpty(st.InstalledCertFileName) &&
+                                         Regex.IsMatch(st.InstalledCertFileName, @"^[0-9a-fA-F]{8}\.0$");
+            bool persistentCertCleaned = !persistentCertPending;
+
+            string activeSerial = st.Serial;
+            if (File.Exists(adbExe) && (st.ChangedProxy || st.AddedAdbReverse || st.InstalledTempCert || persistentCertPending))
+            {
+                // If cancelled mid-reboot (e.g. during Method B standaloneSysVmdk restart), wait briefly for ADB serial to come back online
+                if (IsEmulatorRunning(ldConsole, st.InstanceIndex))
+                {
+                    string resolved = TryResolveOnlineSerialForRestore(adbExe, st.InstanceIndex, activeSerial, persistentCertPending ? 25 : 6);
+                    if (!string.IsNullOrEmpty(resolved))
+                    {
+                        activeSerial = resolved;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(activeSerial) && File.Exists(adbExe))
             {
                 if (st.ChangedProxy)
                 {
@@ -1647,13 +1683,13 @@ namespace FgoTwChaldeaExporter
                             st.OriginalHttpProxy.Equals("null", StringComparison.OrdinalIgnoreCase) ||
                             st.OriginalHttpProxy == ":0")
                         {
-                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy :0", st.Serial), 10000);
-                            RunProcess(adbExe, string.Format("-s {0} shell settings delete global http_proxy", st.Serial), 10000);
+                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy :0", activeSerial), 10000);
+                            RunProcess(adbExe, string.Format("-s {0} shell settings delete global http_proxy", activeSerial), 10000);
                             EmitLog(LogLevel.Info, "已清除模擬器全域代理設定（還原為無代理）。");
                         }
                         else
                         {
-                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy {1}", st.Serial, st.OriginalHttpProxy), 10000);
+                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy {1}", activeSerial, st.OriginalHttpProxy), 10000);
                             EmitLog(LogLevel.Info, "已還原模擬器代理設定為: " + st.OriginalHttpProxy);
                         }
                     }
@@ -1667,30 +1703,41 @@ namespace FgoTwChaldeaExporter
                 {
                     try
                     {
-                        RunProcess(adbExe, string.Format("-s {0} reverse --remove tcp:{1}", st.Serial, st.ReversePort), 10000);
+                        RunProcess(adbExe, string.Format("-s {0} reverse --remove tcp:{1}", activeSerial, st.ReversePort), 10000);
                         EmitLog(LogLevel.Info, "已移除 ADB 通道轉發 (tcp:" + st.ReversePort + ")。");
                     }
                     catch { }
                 }
 
-                if (st.InstalledPersistentCert && !string.IsNullOrEmpty(st.InstalledCertFileName) &&
-                    Regex.IsMatch(st.InstalledCertFileName, @"^[0-9a-fA-F]{8}\.0$"))
+                if (persistentCertPending)
                 {
                     try
                     {
                         string rmCmd = string.Format(
-                            "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null || true); rm -f /system/etc/security/cacerts/{1}; sync'\"",
-                            st.Serial, st.InstalledCertFileName);
+                            "-s {0} shell \"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null || true); rm -f /system/etc/security/cacerts/{1} /data/local/tmp/{1}; sync'\"",
+                            activeSerial, st.InstalledCertFileName);
                         RunProcess(adbExe, rmCmd, 15000);
 
-                        ProcessResult chkGone = RunProcess(adbExe, string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", st.Serial, st.InstalledCertFileName), 10000);
-                        if (chkGone.ExitCode != 0)
+                        // Explicit shell existence check distinguishes NOT_FOUND (deleted or never written) from ADB disconnect or STILL_EXISTS
+                        ProcessResult chkGone = RunProcess(
+                            adbExe,
+                            string.Format("-s {0} shell \"if [ -e /system/etc/security/cacerts/{1} ]; then echo STILL_EXISTS; else echo NOT_FOUND; fi\"", activeSerial, st.InstalledCertFileName),
+                            10000);
+                        string chkOut = chkGone.StdOut ?? "";
+                        if (chkGone.ExitCode == 0 && chkOut.IndexOf("NOT_FOUND", StringComparison.Ordinal) >= 0)
                         {
-                            EmitLog(LogLevel.Info, "已從系統碟移除 Reqable CA 憑證: " + st.InstalledCertFileName);
+                            persistentCertCleaned = true;
+                            st.InstalledPersistentCert = false;
+                            SaveState(_stateFilePath, st);
+                            EmitLog(LogLevel.Info, "已確認系統碟無殘留 Reqable CA 憑證: " + st.InstalledCertFileName);
+                        }
+                        else if (chkOut.IndexOf("STILL_EXISTS", StringComparison.Ordinal) >= 0)
+                        {
+                            EmitLog(LogLevel.Warn, "系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + " 仍存在，將保留 restore_state.json，請稍後在模擬器開啟並啟用 Root／系統碟可寫入時點擊「手動還原設定」。");
                         }
                         else
                         {
-                            EmitLog(LogLevel.Warn, "無法確認系統碟憑證 " + st.InstalledCertFileName + " 是否已移除。");
+                            EmitLog(LogLevel.Warn, "無法透過 ADB 確認系統碟憑證 " + st.InstalledCertFileName + " 是否已移除，將保留 restore_state.json 供稍後點擊「手動還原設定」。");
                         }
                     }
                     catch (Exception ex)
@@ -1702,15 +1749,15 @@ namespace FgoTwChaldeaExporter
                 {
                     try
                     {
-                        RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"", st.Serial), 10000);
+                        RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"", activeSerial), 10000);
                         EmitLog(LogLevel.Info, "已卸載 Reqable 暫時系統憑證掛載 (tmpfs)。");
                     }
                     catch { }
                 }
             }
-            else if (st.InstalledPersistentCert && !string.IsNullOrEmpty(st.InstalledCertFileName))
+            else if (persistentCertPending)
             {
-                EmitLog(LogLevel.Warn, "目前無法透過 ADB 連線模擬器，請在模擬器開啟狀態下確認 /system/etc/security/cacerts/" + st.InstalledCertFileName + "。");
+                EmitLog(LogLevel.Warn, "目前無法透過 ADB 連線模擬器以刪除系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + "，請稍後開啟模擬器再點擊「手動還原設定」。");
             }
 
             // 2. Close Reqable if started by us, restore capture_config & Windows system proxy
@@ -1772,7 +1819,7 @@ namespace FgoTwChaldeaExporter
                 }
             }
 
-            // 3. Restore leidianX.config
+            // 3. Restore leidianX.config (always restore standaloneSysVmdk, adbDebug, rootMode to original values)
             if (st.ChangedConfig && File.Exists(st.ConfigPath) && File.Exists(ldConsole))
             {
                 try
@@ -1808,13 +1855,62 @@ namespace FgoTwChaldeaExporter
                 }
             }
 
-            try
+            if (persistentCertCleaned)
             {
-                if (File.Exists(_stateFilePath)) File.Delete(_stateFilePath);
+                try
+                {
+                    if (File.Exists(_stateFilePath)) File.Delete(_stateFilePath);
+                }
+                catch { }
+                EmitLog(LogLevel.Success, "所有設定已還原完成！");
             }
-            catch { }
+            else
+            {
+                EmitLog(LogLevel.Warn, "其餘設定已還原，但因系統碟憑證尚未確認移除，已保留 restore_state.json 供稍後點擊「手動還原設定」再次清理。");
+            }
+        }
 
-            EmitLog(LogLevel.Success, "所有設定已還原完成！");
+        private static string TryResolveOnlineSerialForRestore(string adbExe, int index, string preferredSerial, int maxWaitSec)
+        {
+            string expectedEmu = "emulator-" + (5554 + index * 2);
+            string expectedTcp = "127.0.0.1:" + (5555 + index * 2);
+            DateTime deadline = DateTime.Now.AddSeconds(maxWaitSec);
+
+            while (DateTime.Now < deadline)
+            {
+                ProcessResult devs = RunProcess(adbExe, "devices", 6000);
+                string txt = devs.StdOut ?? "";
+                string candidate = null;
+
+                if (!string.IsNullOrEmpty(preferredSerial) &&
+                    txt.IndexOf(preferredSerial + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    candidate = preferredSerial;
+                }
+                else if (txt.IndexOf(expectedEmu + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    candidate = expectedEmu;
+                }
+                else if (txt.IndexOf(expectedTcp + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    candidate = expectedTcp;
+                }
+                else
+                {
+                    RunProcess(adbExe, "connect " + expectedTcp, 4000);
+                }
+
+                if (!string.IsNullOrEmpty(candidate))
+                {
+                    ProcessResult ping = RunProcess(adbExe, string.Format("-s {0} shell echo OK", candidate), 5000);
+                    if (ping.ExitCode == 0 && ping.StdOut != null && ping.StdOut.IndexOf("OK", StringComparison.Ordinal) >= 0)
+                    {
+                        return candidate;
+                    }
+                }
+                Thread.Sleep(1500);
+            }
+            return null;
         }
 
         private void SleepCancellable(int totalMs)

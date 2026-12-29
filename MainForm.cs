@@ -78,6 +78,7 @@ namespace FgoTwChaldeaExporter
         private volatile bool _isRunning = false;
         private volatile bool _closeAfterStop = false;
         private Thread _workerThread = null;
+        private readonly ManualResetEvent _workerDoneEvent = new ManualResetEvent(true);
 
         public MainForm()
         {
@@ -621,50 +622,57 @@ namespace FgoTwChaldeaExporter
 
             _rtbLog.Clear();
             SetRunningState(true);
+            _workerDoneEvent.Reset();
 
             _workerThread = new Thread(delegate()
             {
-                ExportResult res = _engine.RunExportFlow(opts);
+                ExportResult res = null;
+                try
+                {
+                    res = _engine.RunExportFlow(opts);
+                }
+                finally
+                {
+                    _isRunning = false;
+                    _workerDoneEvent.Set();
+                }
+
                 BeginInvokeSafe(delegate()
                 {
-                    SetRunningState(false);
-                    RefreshRestoreButtonBadge();
-                    if (_closeAfterStop)
+                    FinishWorkerOnUi(delegate()
                     {
-                        this.Close();
-                        return;
-                    }
-                    if (res.Success)
-                    {
-                        string mainFile = opts.Sanitize ? res.JsonLatestFile : res.RawLatestFile;
-                        string securityNotice = opts.Sanitize
-                            ? "【安全提醒】雖然已剔除帳號驗證資訊，仍請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！"
-                            : "【嚴正警告】完整模式檔案包含帳號登入驗證資訊（authKey / usk / userId 等），切勿任意外傳給第三方；如因外傳造成帳號遺失或任何損失，後果自負！";
-                        DialogResult openAsk = MessageBox.Show(
-                            this,
-                            string.Format(
-                                "匯出完成且所有模擬器／代理設定已自動還原！\n\n" +
-                                "從者／禮裝：{0} 筆\n道具種類：{1} 種\n圖鑑紀錄：{2} 筆\n指令紋章：{3} 筆\n關卡進度：{4} 筆\n" +
-                                "{5}\n主要匯出檔案：\n{6}\n\n{7}\n\n要立即開啟匯出資料夾嗎？",
-                                res.ServantCount,
-                                res.ItemCount,
-                                res.CollectionCount,
-                                res.CommandCodeCount,
-                                res.QuestCount,
-                                opts.Sanitize ? ("已剔除敏感欄位：" + res.RemovedSensitiveCount + " 處（未寫出原始抓包檔）\n") : "",
-                                mainFile,
-                                securityNotice),
-                            "匯出完成",
-                            MessageBoxButtons.YesNo,
-                            opts.Sanitize ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-                        if (openAsk == DialogResult.Yes)
+                        if (res != null && res.Success)
                         {
-                            OpenInExplorer(mainFile, outputDir);
+                            string mainFile = opts.Sanitize ? res.JsonLatestFile : res.RawLatestFile;
+                            string securityNotice = opts.Sanitize
+                                ? "【安全提醒】雖然已剔除帳號驗證資訊，仍請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！"
+                                : "【嚴正警告】完整模式檔案包含帳號登入驗證資訊（authKey / usk / userId 等），切勿任意外傳給第三方；如因外傳造成帳號遺失或任何損失，後果自負！";
+                            DialogResult openAsk = MessageBox.Show(
+                                this,
+                                string.Format(
+                                    "匯出完成且所有模擬器／代理設定已自動還原！\n\n" +
+                                    "從者／禮裝：{0} 筆\n道具種類：{1} 種\n圖鑑紀錄：{2} 筆\n指令紋章：{3} 筆\n關卡進度：{4} 筆\n" +
+                                    "{5}\n主要匯出檔案：\n{6}\n\n{7}\n\n要立即開啟匯出資料夾嗎？",
+                                    res.ServantCount,
+                                    res.ItemCount,
+                                    res.CollectionCount,
+                                    res.CommandCodeCount,
+                                    res.QuestCount,
+                                    opts.Sanitize ? ("已剔除敏感欄位：" + res.RemovedSensitiveCount + " 處（未寫出原始抓包檔）\n") : "",
+                                    mainFile,
+                                    securityNotice),
+                                "匯出完成",
+                                MessageBoxButtons.YesNo,
+                                opts.Sanitize ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                            if (openAsk == DialogResult.Yes)
+                            {
+                                OpenInExplorer(mainFile, outputDir);
+                            }
                         }
-                    }
+                    });
                 });
             });
-            _workerThread.IsBackground = true;
+            _workerThread.IsBackground = false;
             _workerThread.Start();
         }
 
@@ -696,35 +704,48 @@ namespace FgoTwChaldeaExporter
                 string inputPath = dlg.FileName;
                 _rtbLog.Clear();
                 SetRunningState(true);
+                _workerDoneEvent.Reset();
 
                 _workerThread = new Thread(delegate()
                 {
-                    ExportResult res = _engine.RunSanitizeExistingFile(inputPath, outputDir);
+                    ExportResult res = null;
+                    try
+                    {
+                        res = _engine.RunSanitizeExistingFile(inputPath, outputDir);
+                    }
+                    finally
+                    {
+                        _isRunning = false;
+                        _workerDoneEvent.Set();
+                    }
+
                     BeginInvokeSafe(delegate()
                     {
-                        SetRunningState(false);
-                        if (res.Success)
+                        FinishWorkerOnUi(delegate()
                         {
-                            DialogResult openAsk = MessageBox.Show(
-                                this,
-                                string.Format(
-                                    "離線去敏完成！\n\n已剔除敏感欄位：{0} 處\n從者／禮裝：{1} 筆｜道具：{2} 種\n\n輸出檔案：\n{3}\n\n" +
-                                    "【安全提醒】請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！\n\n要立即開啟所在資料夾嗎？",
-                                    res.RemovedSensitiveCount,
-                                    res.ServantCount,
-                                    res.ItemCount,
-                                    res.JsonLatestFile),
-                                "去敏完成",
-                                MessageBoxButtons.YesNo,
-                                MessageBoxIcon.Information);
-                            if (openAsk == DialogResult.Yes)
+                            if (res != null && res.Success)
                             {
-                                OpenInExplorer(res.JsonLatestFile, outputDir);
+                                DialogResult openAsk = MessageBox.Show(
+                                    this,
+                                    string.Format(
+                                        "離線去敏完成！\n\n已剔除敏感欄位：{0} 處\n從者／禮裝：{1} 筆｜道具：{2} 種\n\n輸出檔案：\n{3}\n\n" +
+                                        "【安全提醒】請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！\n\n要立即開啟所在資料夾嗎？",
+                                        res.RemovedSensitiveCount,
+                                        res.ServantCount,
+                                        res.ItemCount,
+                                        res.JsonLatestFile),
+                                    "去敏完成",
+                                    MessageBoxButtons.YesNo,
+                                    MessageBoxIcon.Information);
+                                if (openAsk == DialogResult.Yes)
+                                {
+                                    OpenInExplorer(res.JsonLatestFile, outputDir);
+                                }
                             }
-                        }
+                        });
                     });
                 });
-                _workerThread.IsBackground = true;
+                _workerThread.IsBackground = false;
                 _workerThread.Start();
             }
         }
@@ -1050,30 +1071,57 @@ namespace FgoTwChaldeaExporter
             bool noRelaunch = _chkNoRelaunch.Checked;
             _rtbLog.Clear();
             SetRunningState(true);
+            _workerDoneEvent.Reset();
 
             _workerThread = new Thread(delegate()
             {
-                _engine.RunRestoreOnly(noRelaunch);
+                try
+                {
+                    _engine.RunRestoreOnly(noRelaunch);
+                }
+                finally
+                {
+                    _isRunning = false;
+                    _workerDoneEvent.Set();
+                }
+
                 BeginInvokeSafe(delegate()
                 {
-                    SetRunningState(false);
-                    RefreshRestoreButtonBadge();
+                    FinishWorkerOnUi(null);
                 });
             });
-            _workerThread.IsBackground = true;
+            _workerThread.IsBackground = false;
             _workerThread.Start();
+        }
+
+        private void FinishWorkerOnUi(Action onNormalComplete)
+        {
+            SetRunningState(false);
+            RefreshRestoreButtonBadge();
+            if (_closeAfterStop)
+            {
+                this.Close();
+                return;
+            }
+            if (onNormalComplete != null)
+            {
+                onNormalComplete();
+            }
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
-            if (_isRunning)
+            Thread wt = _workerThread;
+            bool workerStillActive = _isRunning || !_workerDoneEvent.WaitOne(0) || (wt != null && wt.IsAlive);
+
+            if (workerStillActive)
             {
                 e.Cancel = true;
                 if (_closeAfterStop) return;
 
                 DialogResult ans = MessageBox.Show(
                     this,
-                    "目前正在執行匯出流程，關閉視窗將會先中斷並自動還原模擬器、憑證與代理設定。\n確定要中斷並關閉嗎？",
+                    "目前正在執行作業，關閉視窗將會先中斷並等待背景還原模擬器、憑證與代理設定完成後自動關閉。\n確定要中斷並關閉嗎？",
                     "確認關閉",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning);
@@ -1081,9 +1129,30 @@ namespace FgoTwChaldeaExporter
                 if (ans == DialogResult.Yes)
                 {
                     _closeAfterStop = true;
-                    OnCancelClick(sender, EventArgs.Empty);
+                    _btnCancel.Enabled = false;
+                    _btnCancel.Text = "正在還原...";
+                    ApplyPromptStyle("正在中斷流程並等待還原完成，完成後將自動關閉視窗，請稍候...", PromptLevel.Warning);
+                    _engine.RequestCancel();
+
+                    // Wait off the UI thread (never Join on UI thread to avoid deadlock)
+                    Thread closeWaiter = new Thread(delegate()
+                    {
+                        _workerDoneEvent.WaitOne();
+                        BeginInvokeSafe(delegate()
+                        {
+                            if (!this.IsDisposed)
+                            {
+                                this.Close();
+                            }
+                        });
+                    });
+                    closeWaiter.IsBackground = true;
+                    closeWaiter.Start();
                 }
+                return;
             }
+
+            try { _workerDoneEvent.Close(); } catch { }
         }
 
         private void SetRunningState(bool running)

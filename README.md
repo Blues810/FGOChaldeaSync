@@ -1,4 +1,4 @@
-# FGOChaldeaSync (`v1.0.0`)
+# FGOChaldeaSync (`v1.0.1`)
 
 **FGO → Chaldea 資料自動匯出工具**
 
@@ -101,13 +101,12 @@
 
 ---
 
-## 官方下載與安全驗證 (`v1.0.0`)
+## 官方下載與安全驗證 (`v1.0.1`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
-- **VirusTotal 掃描報告（`FGOChaldeaSync_v1.0.0.zip`）**：https://www.virustotal.com/gui/file/aeb21477e122400e3f78990b75c01c202a6cccd45f796fef5f9398055327c02b
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync_v1.0.0.zip` SHA-256**：`AEB21477E122400E3F78990B75C01C202A6CCCD45F796FEF5F9398055327C02B`
-- **`FGOChaldeaSync.exe` SHA-256**：`E40C09AF4C74781334D0CAFAAB9BF3645A195DD365DA68463D37F388A78F17AF`
+- **`FGOChaldeaSync.exe` SHA-256**：`9296948C5B172D28667D1994FD3698D12EF80A9AB34B53887C05C6641B3A6773`
+- **壓縮檔（`.zip`）SHA-256 與 VirusTotal 掃描報告**：請見對應版本 [GitHub Releases](https://github.com/Blues810/FGOChaldeaSync/releases/latest) 頁面說明與隨附的 `SHA256SUMS.txt`。
 
 驗證指令（PowerShell）：
 ```powershell
