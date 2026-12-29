@@ -541,6 +541,11 @@ namespace FgoTwChaldeaExporter
                 {
                     ProcessResult proxyGet = RunProcess(adbExe, string.Format("-s {0} shell settings get global http_proxy", serial), 10000);
                     string origProxy = (proxyGet.StdOut ?? "").Trim();
+                    if (IsStaleReqableProxy(origProxy, proxyHost, proxyPort))
+                    {
+                        EmitLog(LogLevel.Warn, "偵測到模擬器先前殘留 Reqable 代理 (" + origProxy + ")，結束還原時將徹底清除而非寫回殘留設定。");
+                        origProxy = "";
+                    }
                     state.OriginalHttpProxy = origProxy;
                     state.ChangedProxy = true;
                 }
@@ -1681,15 +1686,16 @@ namespace FgoTwChaldeaExporter
                     {
                         if (string.IsNullOrEmpty(st.OriginalHttpProxy) ||
                             st.OriginalHttpProxy.Equals("null", StringComparison.OrdinalIgnoreCase) ||
-                            st.OriginalHttpProxy == ":0")
+                            st.OriginalHttpProxy == ":0" ||
+                            IsStaleReqableProxy(st.OriginalHttpProxy, null, st.ReversePort > 0 ? st.ReversePort : 9000))
                         {
-                            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy :0", activeSerial), 10000);
-                            RunProcess(adbExe, string.Format("-s {0} shell settings delete global http_proxy", activeSerial), 10000);
-                            EmitLog(LogLevel.Info, "已清除模擬器全域代理設定（還原為無代理）。");
+                            ClearAndroidGlobalProxy(adbExe, activeSerial);
+                            EmitLog(LogLevel.Info, "已完整清除模擬器全域代理設定（含 http_proxy、global_http_proxy_host / port 並同步寫入磁碟）。");
                         }
                         else
                         {
                             RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy {1}", activeSerial, st.OriginalHttpProxy), 10000);
+                            RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'sync' 2>/dev/null || sync\"", activeSerial), 10000);
                             EmitLog(LogLevel.Info, "已還原模擬器代理設定為: " + st.OriginalHttpProxy);
                         }
                     }
@@ -1868,6 +1874,61 @@ namespace FgoTwChaldeaExporter
             {
                 EmitLog(LogLevel.Warn, "其餘設定已還原，但因系統碟憑證尚未確認移除，已保留 restore_state.json 供稍後點擊「手動還原設定」再次清理。");
             }
+        }
+
+        private void ClearAndroidGlobalProxy(string adbExe, string serial)
+        {
+            // Android 9+ ConnectivityService mirrors http_proxy into global_http_proxy_host / port
+            // and reloads them on boot; clear all 5 global proxy keys and flush to disk to prevent bounce-back.
+            RunProcess(adbExe, string.Format("-s {0} shell settings put global http_proxy :0", serial), 10000);
+            Thread.Sleep(800);
+            RunProcess(
+                adbExe,
+                string.Format(
+                    "-s {0} shell \"settings delete global http_proxy; settings delete global global_http_proxy_host; settings delete global global_http_proxy_port; settings delete global global_http_proxy_exclusion_list; settings delete global global_proxy_pac_url; su -c 'sync' 2>/dev/null || sync\"",
+                    serial),
+                15000);
+        }
+
+        public static bool IsStaleReqableProxy(string proxyValue, string expectedLanHost, int reqablePort)
+        {
+            if (string.IsNullOrEmpty(proxyValue) || reqablePort <= 0) return false;
+            string p = proxyValue.Trim();
+            if (p.Length == 0) return false;
+
+            string portSuffix = ":" + reqablePort.ToString();
+            if (!p.EndsWith(portSuffix, StringComparison.Ordinal)) return false;
+
+            string host = p.Substring(0, p.Length - portSuffix.Length).Trim();
+            if (string.IsNullOrEmpty(host)) return false;
+
+            if (!string.IsNullOrEmpty(expectedLanHost) &&
+                host.Equals(expectedLanHost.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("10.0.2.2", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            try
+            {
+                IPAddress[] addrs = Dns.GetHostAddresses(Dns.GetHostName());
+                for (int i = 0; i < addrs.Length; i++)
+                {
+                    if (addrs[i].AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                        host.Equals(addrs[i].ToString(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+
+            return false;
         }
 
         private static string TryResolveOnlineSerialForRestore(string adbExe, int index, string preferredSerial, int maxWaitSec)

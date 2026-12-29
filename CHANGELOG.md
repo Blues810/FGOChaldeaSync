@@ -5,6 +5,16 @@
 
 ---
 
+## [v1.0.2] - 2026-12-29
+
+- **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.2
+
+### 修正（Android 9 模擬器代理還原修復）
+- **完整清除全部 Android 全域代理鍵**：修正結束還原時僅刪除 `http_proxy` 導致 Android 9 重啟模擬器後從 `global_http_proxy_host` / `global_http_proxy_port` 自動回彈殘留代理、進而造成 FGO 顯示「伺服器連線中斷」的問題；現在會一併刪除 `http_proxy`、`global_http_proxy_host`、`global_http_proxy_port`、`global_http_proxy_exclusion_list`、`global_proxy_pac_url` 並執行 `sync` 寫回磁碟。
+- **防呆偵測殘留 Reqable 代理**：啟動前若偵測到模擬器已殘留指向本機 Reqable 連接埠的舊代理，不再將其誤存為「原始代理設定」，確保結束還原時徹底清空。
+
+---
+
 ## [v1.0.1] - 2026-12-29
 
 - **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.1
