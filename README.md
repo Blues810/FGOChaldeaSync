@@ -3,10 +3,13 @@
 **FGO → Chaldea 資料自動匯出工具**
 
 - **作者**：Blues
+- **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 
 本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
 
 > **前置環境需求**：電腦需先安裝 **雷電模擬器 (LDPlayer)**（官網下載：https://tw.ldplayer.net/ ）與 **Reqable**（官網下載：https://reqable.com/download ）。程式啟動時會自動偵測兩者，若找不到會提示官網下載網址或讓你手動指定安裝路徑。
+
+---
 
 ## 主要功能
 
@@ -21,33 +24,82 @@
    - 可按 **瀏覽...** 改為其他資料夾、按 **預設** 回復預設路徑、按 **開啟資料夾** 快速開啟檔案總管（並會自動記憶上次設定）。
 4. **即時進度條與手動操作提示**：
    - 依階段顯示目前進度（`0%`～`100%`）與詳細執行紀錄。
-   - 需要你操作時（例如進入雷電模擬器點擊 FGO 直到主畫面）會以醒目黃色提示框與倒數秒數提醒。
+   - 需要操作時會以醒目黃色提示框與倒數秒數提醒。
 5. **全自動設定與完整還原**：
    - 自動開啟雷電模擬器 ADB 偵錯與 Root（結束後自動還原 `leidian0.config`）。
    - 自動透過 `tmpfs` 安裝 Reqable 系統 CA 憑證（無須改寫系統碟；若走系統碟 fallback，還原時會自動刪除系統碟內的憑證檔）。
    - 啟動 Reqable 前自動暫時關閉其 `proxySystem`（**不更改 Windows 系統代理、不影響 PC 上網**），僅設定模擬器全域代理並於結束或按「停止並還原」時自動清除。
 6. **跨電腦自動偵測與全自動點擊進入遊戲**：
-   - **跨電腦路徑偵測**：依序透過「執行中程序 → Windows 登錄檔（Uninstall / 軟體登錄鍵）→ 全硬碟掃描」自動尋找雷電模擬器與 Reqable；若仍找不到會自動彈出選擇視窗，亦可透過介面 **「程式路徑設定...」** 手動指定。
+   - **跨電腦路徑偵測**：依序透過「執行中程序 → Windows 登錄檔 → 全硬碟掃描」自動尋找雷電模擬器與 Reqable；找不到時提供官網連結與手動選擇路徑功能。
    - **全自動點擊進入遊戲（可勾選開關）**：啟動 FGO 後透過畫面分析避開純黑載入與系統彈窗，自動點擊安全區域通過片頭與標題畫面觸發 `topLogin`；若偵測到帳號登入視窗會自動暫停並提示手動登入。
 7. **內建輔助功能**：
    - **離線去敏既有檔案...**：不需啟動模擬器，即可將已匯出的 `.txt`／`.json` 轉為去敏版 Chaldea JSON。
    - **手動還原設定**：若曾發生異常中斷，可一鍵從 `restore_state.json` 還原所有設定。
 
-## 在 Chaldea 中匯入資料
+---
+
+## 完整操作教學（從零開始）
+
+### 第一步：安裝前置軟體（只需做一次）
+
+1. **安裝雷電模擬器 (LDPlayer 9)**
+   - 前往官網下載安裝：https://tw.ldplayer.net/
+   - 開啟雷電模擬器，在裡面安裝 **FGO**（繁中服 Google Play 版或官網 MyCard APK 版皆可）並**先登入好你的遊戲帳號**。
+2. **安裝 Reqable（抓包工具）**
+   - 前往官網下載 Windows 版並安裝：https://reqable.com/download
+   - ⚠️ **重要（首次使用必做）**：安裝完成後請**手動開啟一次 Reqable**，讓它完成初始化並自動產生根憑證；若跳出「安裝 Windows 憑證」提示可按完成或略過，確認主畫面打開後即可關閉 Reqable。
+   - 之後就不需要自己開 Reqable 或設定代理，交給 `FGOChaldeaSync` 全自動處理即可。
+
+### 第二步：下載並執行 `FGOChaldeaSync` 匯出資料
+
+1. **下載程式**
+   - 前往官方 Releases 下載最新版壓縮檔：https://github.com/Blues810/FGOChaldeaSync/releases/latest
+   - 解壓縮後，雙擊執行 **`FGOChaldeaSync.exe`**。
+2. **確認環境偵測狀態**
+   - 視窗最上方會自動顯示偵測結果：
+     - `雷電模擬器：✔ 已偵測`
+     - `Reqable：✔ 已偵測`
+   - 若其中一項顯示 `✘ 未偵測`（例如裝在自訂資料夾），直接點擊該紅字或按 **「程式路徑設定...」** 手動指定安裝位置即可。
+3. **選擇匯出設定**
+   - **遊戲伺服器**：選擇你要匯出的區服（預設 **繁中服 TW**）。
+   - **匯出模式**：建議維持預設的 **「去敏模式（推薦）」**（自動剔除帳號驗證資訊，不留原始抓包檔，更安全）。
+   - **匯出資料夾**：預設為程式同資料夾下的 `exports`（會自動建立），也可按 **「瀏覽...」** 改成其他資料夾。
+   - **全自動模式**：預設勾選（會自動偵測模擬器畫面點擊進入遊戲）。
+4. **開始匯出**
+   - 點擊藍色按鈕 **「開始匯出」**。
+   - 程式會自動依序完成：開啟模擬器 ADB → 掛載系統憑證 → 啟動 Reqable（不動電腦代理，不影響上網）→ 套用模擬器代理 → 開啟 FGO 並自動點擊進入遊戲 → 擷取登入資料。
+   - **什麼時候需要手動操作？**
+     - 正常已登入狀態下**全程免動手**（約 1～2 分鐘完成）。
+     - 若模擬器內剛好跳出**遊戲版本更新彈窗**或**重新登入帳號視窗**，程式會自動暫停點擊並以黃色提示框通知你，手動點完進入遊戲主畫面即可。
+5. **自動還原與取得檔案**
+   - 抓到資料後，程式會自動匯出檔案，並**自動清除模擬器代理、卸載憑證、關閉 Reqable、還原雷電模擬器原始設定**。
+   - 出現「匯出完成」視窗時按 **「是」**，就會直接開啟匯出資料夾並反白選取檔案（例如 `latest_tw_toplogin_sanitized.json`）。
+
+### 第三步：將匯出的檔案匯入 Chaldea
 
 - **Chaldea 官網**：https://chaldea.center/
 - **Chaldea 官方 HTTPS 抓包匯入教學**：https://docs.chaldea.center/zh/guide/import_https/
 
-1. 開啟 **Chaldea**，確認上方帳號與你所選的伺服器一致（例如 **繁中服 (TW)**）。
-2. 點選首頁 **匯入 (Import)** → **HTTPS 監聽** → **從檔案匯入**。
-3. 選擇匯出資料夾內的 `latest_<伺服器代號>_toplogin_sanitized.json`（去敏模式，例如繁中服為 `latest_tw_toplogin_sanitized.json`）或 `latest_<伺服器代號>_toplogin_chaldea.txt`（完整模式，例如 `latest_tw_toplogin_chaldea.txt`）即可完成同步。
-   - 註：若先前曾用未去敏檔匯入過，首次改用去敏檔時 Chaldea 會跳出 `Last imported / Current importing (Anonymous)` 多帳號防呆警告，將滑桿拉到最右按「確定」匯入一次後，之後就不會再跳提示。
+1. 開啟 **Chaldea**，確認上方選擇的帳號與你的 FGO 伺服器一致（例如 **繁中服 TW**）。
+2. 點選首頁 **「匯入 (Import)」** → **「HTTPS 監聽」** → 右上角 **「從檔案匯入」**。
+3. 選擇剛剛匯出的檔案：
+   - 去敏模式：`latest_tw_toplogin_sanitized.json`（其他服則為 `latest_<伺服器代號>_toplogin_sanitized.json`）
+   - 完整模式：`latest_tw_toplogin_chaldea.txt`
+4. 確認畫面顯示的從者、禮裝、素材數量無誤後，按右下角 **「導入」** 即完成同步！
+   - 💡 **小提醒**：如果你以前用「未去敏檔」匯入過，第一次改用「去敏檔」時 Chaldea 會跳出 `Last imported / Current importing (Anonymous)` 的多帳號防呆確認視窗，把滑桿拉到最右邊按「確定」匯入一次後，之後再匯入就不會再跳提示。
 
-## 重新編譯
+---
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-```
+## 常見問題（FAQ）
+
+- **Q：中途按取消或意外關閉，模擬器無法上網怎麼辦？**  
+  A：開啟 `FGOChaldeaSync.exe`，點右上角的 **「手動還原設定」** 即可一鍵回復代理與雷電模擬器設定。
+- **Q：匯出資料夾裡為什麼有兩個內容一樣的檔案？**  
+  A：`latest_...` 是固定檔名（每次覆蓋，方便在 Chaldea 每次選同一個檔）；帶日期時間的是歷史備份檔。
+- **Q：開啟程式時 Windows SmartScreen 或少數防毒跳提醒？**  
+  A：因個人免費工具未購買商業數位簽章，可先用 PowerShell `Get-FileHash .\FGOChaldeaSync.exe -Algorithm SHA256` 比對下方官方校驗碼，確認為官方原版即可安心使用。
+
+---
 
 ## 官方下載與安全驗證 (`v1.0.0`)
 
@@ -64,6 +116,8 @@ Get-FileHash .\FGOChaldeaSync.exe -Algorithm SHA256
 
 > 註：本程式為個人開發、未購買商業數位簽章的 `.NET` 工具，且需操作模擬器與代理還原，少數防毒的 AI 啟發式引擎（`MachineLearning/Anomalous`）可能出現誤報；主流防毒皆檢測為安全，本專案亦公開完整原始碼供檢視與自行編譯。
 
+---
+
 ## 免責聲明與注意事項
 
 1. **非官方工具聲明**：本工具為玩家個人開發之開源輔助工具，與《Fate/Grand Order》各區營運／開發商及 Chaldea 開發團隊皆無任何關聯或合作關係，僅供個人同步遊戲進度至 Chaldea 使用。
@@ -74,3 +128,11 @@ Get-FileHash .\FGOChaldeaSync.exe -Algorithm SHA256
    - 不保證本方法適用於未來所有遊戲客戶端更新。
    - **繁中服 (TW)／簡中服 (CN)** 支援官方客戶端直接抓包；**日服 (JP)／美服 (NA)** 因官方客戶端具額外 SSL 校驗或模擬器限制，可能無法直接透過常規代理抓包。
 6. **憑證效期提醒**：若日後突然無法抓包或連線異常，請檢查 Reqable 根憑證是否已過期，必要時請於 Reqable 中重新產生憑證。
+
+---
+
+## 自行重新編譯
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
