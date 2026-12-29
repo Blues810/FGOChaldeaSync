@@ -18,6 +18,7 @@ namespace FgoTwChaldeaExporter
     {
         public const string AppVersion = "v1.0.0";
         public const string AuthorName = "Blues";
+        public const string GitHubReleasesUrl = "https://github.com/Blues810/FGOChaldeaSync/releases/latest";
         public const string LdPlayerDownloadUrl = "https://tw.ldplayer.net/";
         public const string ReqableDownloadUrl = "https://reqable.com/download";
 

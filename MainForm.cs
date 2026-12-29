@@ -440,7 +440,7 @@ namespace FgoTwChaldeaExporter
             _rtbLog.WordWrap = true;
             grpLog.Controls.Add(_rtbLog);
 
-            // 5. Footer Bar (Version & Author)
+            // 5. Footer Bar (Version, Author, GitHub Latest Release Link)
             FlowLayoutPanel pnlFooter = new FlowLayoutPanel();
             pnlFooter.Location = new Point(pad, this.ClientSize.Height - footerH - 4);
             pnlFooter.Size = new Size(contentW, footerH);
@@ -452,12 +452,25 @@ namespace FgoTwChaldeaExporter
             this.Controls.Add(pnlFooter);
 
             Label lblAbout = new Label();
-            lblAbout.Text = string.Format("版本：{0}  ｜  作者：{1}", Program.AppVersion, Program.AuthorName);
+            lblAbout.Text = string.Format("版本：{0}  ｜  作者：{1}  ｜  官方最新版：", Program.AppVersion, Program.AuthorName);
             lblAbout.AutoSize = true;
             lblAbout.Margin = new Padding(0, 0, 0, 0);
             lblAbout.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
             lblAbout.ForeColor = Color.FromArgb(90, 98, 110);
             pnlFooter.Controls.Add(lblAbout);
+
+            LinkLabel lnkGitHub = new LinkLabel();
+            lnkGitHub.Text = Program.GitHubReleasesUrl;
+            lnkGitHub.AutoSize = true;
+            lnkGitHub.Margin = new Padding(0, 0, 0, 0);
+            lnkGitHub.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lnkGitHub.LinkColor = Color.FromArgb(25, 118, 210);
+            lnkGitHub.ActiveLinkColor = Color.FromArgb(13, 71, 161);
+            lnkGitHub.LinkClicked += delegate
+            {
+                OpenUrlInBrowser(Program.GitHubReleasesUrl);
+            };
+            pnlFooter.Controls.Add(lnkGitHub);
         }
 
         private void OnModeSelectedIndexChanged(object sender, EventArgs e)

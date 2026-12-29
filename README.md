@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync.exe` SHA-256**：`68E59101DB84E09E6B35E1236C8E2541DCA05B948B7D3A53DFB95762DE5B252A`
+- **`FGOChaldeaSync.exe` SHA-256**：`E40C09AF4C74781334D0CAFAAB9BF3645A195DD365DA68463D37F388A78F17AF`
 
 驗證指令（PowerShell）：
 ```powershell
