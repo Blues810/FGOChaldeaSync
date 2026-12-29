@@ -440,7 +440,7 @@ namespace FgoTwChaldeaExporter
             _rtbLog.WordWrap = true;
             grpLog.Controls.Add(_rtbLog);
 
-            // 5. Footer Bar (Version, Author, YouTube Channel Link)
+            // 5. Footer Bar (Version & Author)
             FlowLayoutPanel pnlFooter = new FlowLayoutPanel();
             pnlFooter.Location = new Point(pad, this.ClientSize.Height - footerH - 4);
             pnlFooter.Size = new Size(contentW, footerH);
@@ -452,25 +452,12 @@ namespace FgoTwChaldeaExporter
             this.Controls.Add(pnlFooter);
 
             Label lblAbout = new Label();
-            lblAbout.Text = string.Format("版本：{0}  ｜  作者：{1}  ｜  YouTube 頻道：", Program.AppVersion, Program.AuthorName);
+            lblAbout.Text = string.Format("版本：{0}  ｜  作者：{1}", Program.AppVersion, Program.AuthorName);
             lblAbout.AutoSize = true;
             lblAbout.Margin = new Padding(0, 0, 0, 0);
             lblAbout.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
             lblAbout.ForeColor = Color.FromArgb(90, 98, 110);
             pnlFooter.Controls.Add(lblAbout);
-
-            LinkLabel lnkYoutube = new LinkLabel();
-            lnkYoutube.Text = Program.AuthorYouTubeUrl;
-            lnkYoutube.AutoSize = true;
-            lnkYoutube.Margin = new Padding(0, 0, 0, 0);
-            lnkYoutube.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
-            lnkYoutube.LinkColor = Color.FromArgb(25, 118, 210);
-            lnkYoutube.ActiveLinkColor = Color.FromArgb(13, 71, 161);
-            lnkYoutube.LinkClicked += delegate
-            {
-                OpenUrlInBrowser(Program.AuthorYouTubeUrl);
-            };
-            pnlFooter.Controls.Add(lnkYoutube);
         }
 
         private void OnModeSelectedIndexChanged(object sender, EventArgs e)

@@ -3,7 +3,6 @@
 **FGO → Chaldea 資料自動匯出工具**
 
 - **作者**：Blues
-- **YouTube 頻道**：https://www.youtube.com/@Blue810
 
 本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
 
@@ -53,11 +52,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ## 官方下載與安全驗證 (`v1.0.0`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
-- **VirusTotal 掃描報告（`FGOChaldeaSync_v1.0.0.zip`）**：https://www.virustotal.com/gui/file/4347befb2edd70bd1052d3d065672016386db34b293bcc976ef4c91172a32957
-  > 註：本程式為個人開發、未購買商業數位簽章的 `.NET` 工具，且需操作模擬器與代理還原，少數防毒的 AI 啟發式引擎（`MachineLearning/Anomalous`）可能出現誤報；Microsoft Defender、ESET、Kaspersky、BitDefender、TrendMicro 等 64 家主流引擎皆檢測為安全，本專案亦公開完整原始碼供檢視與自行編譯。
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync_v1.0.0.zip` SHA-256**：`4347BEFB2EDD70BD1052D3D065672016386DB34B293BCC976EF4C91172A32957`
-- **`FGOChaldeaSync.exe` SHA-256**：`E3AA865BB6423FF389FB116310D487110A18BD760D6ADAED2457E19C7EF591A8`
+- **`FGOChaldeaSync.exe` SHA-256**：`68E59101DB84E09E6B35E1236C8E2541DCA05B948B7D3A53DFB95762DE5B252A`
 
 驗證指令（PowerShell）：
 ```powershell
@@ -65,3 +61,4 @@ Get-FileHash .\FGOChaldeaSync.exe -Algorithm SHA256
 ```
 
 > **安全提醒**：請務必僅從本頁官方 Releases 連結下載；不論任何模式，匯出檔案請妥善保管、切勿任意外傳給第三方，如因外傳造成帳號或資料損失，後果自負。
+> 註：本程式為個人開發、未購買商業數位簽章的 `.NET` 工具，且需操作模擬器與代理還原，少數防毒的 AI 啟發式引擎（`MachineLearning/Anomalous`）可能出現誤報；主流防毒皆檢測為安全，本專案亦公開完整原始碼供檢視與自行編譯。
