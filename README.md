@@ -36,6 +36,9 @@
 
 ## 在 Chaldea 中匯入資料
 
+- **Chaldea 官網**：https://chaldea.center/
+- **Chaldea 官方 HTTPS 抓包匯入教學**：https://docs.chaldea.center/zh/guide/import_https/
+
 1. 開啟 **Chaldea**，確認上方帳號與你所選的伺服器一致（例如 **繁中服 (TW)**）。
 2. 點選首頁 **匯入 (Import)** → **HTTPS 監聽** → **從檔案匯入**。
 3. 選擇匯出資料夾內的 `latest_<伺服器代號>_toplogin_sanitized.json`（去敏模式，例如繁中服為 `latest_tw_toplogin_sanitized.json`）或 `latest_<伺服器代號>_toplogin_chaldea.txt`（完整模式，例如 `latest_tw_toplogin_chaldea.txt`）即可完成同步。
