@@ -2,6 +2,8 @@
 
 **FGO → Chaldea 資料自動匯出工具**
 
+- **作者**：Blues
+
 本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
 
 > **前置環境需求**：電腦需先安裝 **雷電模擬器 (LDPlayer)**（官網下載：https://tw.ldplayer.net/ ）與 **Reqable**（官網下載：https://reqable.com/download ）。程式啟動時會自動偵測兩者，若找不到會提示官網下載網址或讓你手動指定安裝路徑。
@@ -50,7 +52,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ## 官方下載與安全驗證 (`v1.0.0`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
+- **VirusTotal 掃描報告（`FGOChaldeaSync_v1.0.0.zip`）**：https://www.virustotal.com/gui/file/aeb21477e122400e3f78990b75c01c202a6cccd45f796fef5f9398055327c02b
 - **PublicKeyToken**：`d6dc83bd629636e4`
+- **`FGOChaldeaSync_v1.0.0.zip` SHA-256**：`AEB21477E122400E3F78990B75C01C202A6CCCD45F796FEF5F9398055327C02B`
 - **`FGOChaldeaSync.exe` SHA-256**：`E40C09AF4C74781334D0CAFAAB9BF3645A195DD365DA68463D37F388A78F17AF`
 
 驗證指令（PowerShell）：
@@ -58,5 +62,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 Get-FileHash .\FGOChaldeaSync.exe -Algorithm SHA256
 ```
 
-> **安全提醒**：請務必僅從本頁官方 Releases 連結下載；不論任何模式，匯出檔案請妥善保管、切勿任意外傳給第三方，如因外傳造成帳號或資料損失，後果自負。
 > 註：本程式為個人開發、未購買商業數位簽章的 `.NET` 工具，且需操作模擬器與代理還原，少數防毒的 AI 啟發式引擎（`MachineLearning/Anomalous`）可能出現誤報；主流防毒皆檢測為安全，本專案亦公開完整原始碼供檢視與自行編譯。
+
+## 免責聲明與注意事項
+
+1. **非官方工具聲明**：本工具為玩家個人開發之開源輔助工具，與《Fate/Grand Order》各區營運／開發商及 Chaldea 開發團隊皆無任何關聯或合作關係，僅供個人同步遊戲進度至 Chaldea 使用。
+2. **運作原理與隱私**：本工具全程於使用者本機執行，僅協助自動化設定雷電模擬器、Reqable 本機代理與擷取 `topLogin` 登入回應，**不會收集或上傳任何帳號資料至第三方伺服器**；完整原始碼已公開供檢視與自行編譯。
+3. **風險自負**：使用前請確認了解抓包原理與可能風險，**若不信任本方式請勿使用**；使用本工具所產生之任何風險、帳號異常或資料損失，皆由使用者自行承擔。
+4. **檔案保管提醒**：原始 `topLogin` 回應包含 `userId`、`usk`、`authKey`、`secretKey` 等帳號驗證憑證，請優先使用預設的「去敏模式」；**不論任何模式，匯出檔案皆切勿任意外傳給第三方或上傳公開平台**，如因外傳造成損失後果自負。
+5. **版本相容性與區服限制**：
+   - 不保證本方法適用於未來所有遊戲客戶端更新。
+   - **繁中服 (TW)／簡中服 (CN)** 支援官方客戶端直接抓包；**日服 (JP)／美服 (NA)** 因官方客戶端具額外 SSL 校驗或模擬器限制，可能無法直接透過常規代理抓包。
+6. **憑證效期提醒**：若日後突然無法抓包或連線異常，請檢查 Reqable 根憑證是否已過期，必要時請於 Reqable 中重新產生憑證。
