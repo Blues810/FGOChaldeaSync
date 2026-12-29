@@ -3,6 +3,7 @@
 **FGO → Chaldea 資料自動匯出工具**
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
+- **版本更新紀錄**：[CHANGELOG.md](CHANGELOG.md)
 
 本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
 
