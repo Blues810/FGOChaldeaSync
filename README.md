@@ -1,4 +1,4 @@
-# FGOChaldeaSync (`v1.0.2`)
+# FGOChaldeaSync (`v1.0.3`)
 
 **FGO → Chaldea 資料自動匯出工具**
 
@@ -47,8 +47,8 @@
    - 開啟雷電模擬器，在裡面安裝 **FGO**（繁中服 Google Play 版或官網 MyCard APK 版皆可）並**先登入好你的遊戲帳號**。
 2. **安裝 Reqable（抓包工具）**
    - 前往官網下載 Windows 版並安裝：https://reqable.com/download
-   - ⚠️ **重要（首次使用必做）**：安裝完成後請**手動開啟一次 Reqable**，讓它完成初始化並自動產生根憑證；若跳出「安裝 Windows 憑證」提示可按完成或略過，確認主畫面打開後即可關閉 Reqable。
-   - 之後就不需要自己開 Reqable 或設定代理，交給 `FGOChaldeaSync` 全自動處理即可。
+   - ⚠️ **重要（首次使用必做）**：安裝完成後請**手動開啟一次 Reqable**，讓它完成初始化並安裝 Windows 根憑證，確認主畫面打開後即可**關閉 Reqable**。
+   - **免手動導出憑證、免另外裝 ADB**：`FGOChaldeaSync` 會自動從本機或 Windows 憑證存放區取得 Reqable CA 憑證，並直接使用雷電模擬器內建的 `adb.exe` 自動掛載，**不需要**在 Reqable 裡手動點「安裝證書到 Android」，也不需要自己開著 Reqable。
 
 ### 第二步：下載並執行 `FGOChaldeaSync` 匯出資料
 
@@ -101,11 +101,11 @@
 
 ---
 
-## 官方下載與安全驗證 (`v1.0.2`)
+## 官方下載與安全驗證 (`v1.0.3`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync.exe` SHA-256**：`BF16E051269071764FCAC4D7334DDFBCADEDEB5D7639A6E018EC224E1E8F27A9`
+- **`FGOChaldeaSync.exe` SHA-256**：`471E7A0EE9CB3D91390467CFE7E809C139DFF210BF6F929031D9E10E375C9906`
 - **壓縮檔（`.zip`）SHA-256 與 VirusTotal 掃描報告**：請見對應版本 [GitHub Releases](https://github.com/Blues810/FGOChaldeaSync/releases/latest) 頁面說明與隨附的 `SHA256SUMS.txt`。
 
 驗證指令（PowerShell）：

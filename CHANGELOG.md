@@ -5,6 +5,19 @@
 
 ---
 
+## [v1.0.3] - 2026-12-30
+
+- **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.3
+
+### 改進與修正（全新安裝 Reqable 免手動導出憑證）
+- **三層自動取得 Reqable CA 憑證（免管理員權限）**：修正全新安裝 Reqable 的電腦因尚未產生 `%APPDATA%\Reqable\certificate\reqable-root.crt` 而報「找不到 Reqable CA 憑證」的問題。現在依序自動檢查：
+  1. `%APPDATA%\Reqable\certificate\` 既有 `.crt`／`.pem` 憑證檔；
+  2. 以唯讀模式從 Windows 根憑證存放區（`CurrentUser\Root`／`LocalMachine\Root`）自動匯出 `Reqable CA` 公開憑證；
+  3. 若尚未安裝 Windows 憑證，則自動啟動 Reqable 並透過本機代理嘗試下載 `http://reqable.com/cert`。
+- **更新新手安裝說明**：於 `README.md` 明確標註免另裝外部 ADB、免於 Reqable 內手動安裝 Android 證書。
+
+---
+
 ## [v1.0.2] - 2026-12-29
 
 - **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.2

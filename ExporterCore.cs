@@ -401,20 +401,29 @@ namespace FgoTwChaldeaExporter
 
                 string adbExe = FindPreferredAdbExe(ldDir, reqablePrefsPath);
 
-                if (!File.Exists(reqableCertPath))
-                {
-                    throw new Exception("找不到 Reqable CA 憑證: " + reqableCertPath + "（請先至少開啟過一次 Reqable 產生憑證）");
-                }
-
                 int proxyPort = ReadReqableProxyPort(reqableCaptureCfg, 9000);
                 string proxyHost = ResolveProxyHost(opts.ProxyHost, reqableDataDir);
-                string certHash = ComputeAndroidCertHashOld(reqableCertPath);
-                string certFileName = certHash + ".0";
+
+                string certSource = null;
+                string resolvedCertPath = TryResolveLocalReqableCert(reqableDataDir, reqableCertPath, out certSource);
+                string certFileName = null;
+                if (!string.IsNullOrEmpty(resolvedCertPath))
+                {
+                    reqableCertPath = resolvedCertPath;
+                    certFileName = ComputeAndroidCertHashOld(reqableCertPath) + ".0";
+                }
 
                 EmitLog(LogLevel.Info, "雷電模擬器路徑: " + ldDir + " (編號 " + opts.InstanceIndex + ")");
                 EmitLog(LogLevel.Info, "使用 ADB 執行檔: " + adbExe);
                 EmitLog(LogLevel.Info, "Reqable 執行檔: " + reqableExe + " (代理位址: " + proxyHost + ":" + proxyPort + ")");
-                EmitLog(LogLevel.Info, "Reqable CA 憑證雜湊: " + certFileName);
+                if (!string.IsNullOrEmpty(certFileName))
+                {
+                    EmitLog(LogLevel.Info, "Reqable CA 憑證來源: " + certSource + " (" + certFileName + ")");
+                }
+                else
+                {
+                    EmitLog(LogLevel.Warn, "尚未找到本機 reqable-root.crt 或 Windows Reqable 憑證，將於啟動 Reqable 後嘗試透過本機代理自動取得。");
+                }
 
                 // 2. Load existing restore state or create new state
                 RestoreState state = null;
@@ -515,6 +524,35 @@ namespace FgoTwChaldeaExporter
                 EmitLog(LogLevel.Info, "ADB 已連線至模擬器: " + serial);
                 CheckCancelled();
 
+                // If local/Windows-store CA cert was not found yet, start Reqable first and fetch cert from its local proxy
+                bool reqableStarted = false;
+                if (string.IsNullOrEmpty(certFileName))
+                {
+                    EmitStage(28, "[步驟 2/6] 啟動 Reqable 並自動取得 CA 憑證", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理）以自動取得 CA 憑證，請稍候...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "本機尚未有 reqable-root.crt，先啟動 Reqable 並透過本機代理取得 CA 憑證...");
+                    EnsureReqableRunningAndListening(reqableExe, reqableCaptureDir, reqableCaptureCfg, proxyPort, state);
+                    SaveState(_stateFilePath, state);
+                    reqableStarted = true;
+                    CheckCancelled();
+
+                    string downloadedPath = TryDownloadReqableCertFromProxy(proxyPort, reqableCertPath);
+                    if (string.IsNullOrEmpty(downloadedPath))
+                    {
+                        // Retry Windows cert store once in case starting Reqable just installed/updated it
+                        downloadedPath = ExportReqableCertFromWindowsStore(reqableCertPath);
+                    }
+                    if (string.IsNullOrEmpty(downloadedPath))
+                    {
+                        throw new Exception(
+                            "找不到 Reqable CA 憑證，且無法從 Windows 憑證存放區或本機代理自動取得。" +
+                            "請先開啟 Reqable → 點上方「證書」→「安裝證書」或「導出證書 (.crt)」改名為 reqable-root.crt 放進 " +
+                            Path.GetDirectoryName(reqableCertPath) + " 後重試。");
+                    }
+                    reqableCertPath = downloadedPath;
+                    certFileName = ComputeAndroidCertHashOld(reqableCertPath) + ".0";
+                    EmitLog(LogLevel.Info, "已透過 Reqable 自動取得 CA 憑證: " + reqableCertPath + " (" + certFileName + ")");
+                }
+
                 // 4. Step 2: Install Reqable CA certificate
                 EmitStage(32, "[步驟 2/6] 安裝 Reqable 系統 CA 憑證", "正在自動安裝 Reqable 系統憑證至模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
                 EmitLog(LogLevel.Step, "[2/6] 檢查並自動安裝 Reqable 系統 CA 憑證...");
@@ -527,11 +565,19 @@ namespace FgoTwChaldeaExporter
                 CheckCancelled();
 
                 // 5. Step 3: Start Reqable (without modifying Windows PC proxy)
-                EmitStage(46, "[步驟 3/6] 啟動 Reqable 抓包代理", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理），請稍候...", PromptLevel.Working);
-                EmitLog(LogLevel.Step, "[3/6] 啟動 Reqable 並確認抓包代理運作中（不更改 Windows 系統代理）...");
-                EnsureReqableRunningAndListening(reqableExe, reqableCaptureDir, reqableCaptureCfg, proxyPort, state);
-                SaveState(_stateFilePath, state);
-                CheckCancelled();
+                if (!reqableStarted)
+                {
+                    EmitStage(46, "[步驟 3/6] 啟動 Reqable 抓包代理", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理），請稍候...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "[3/6] 啟動 Reqable 並確認抓包代理運作中（不更改 Windows 系統代理）...");
+                    EnsureReqableRunningAndListening(reqableExe, reqableCaptureDir, reqableCaptureCfg, proxyPort, state);
+                    SaveState(_stateFilePath, state);
+                    CheckCancelled();
+                }
+                else
+                {
+                    EmitStage(46, "[步驟 3/6] Reqable 抓包代理就緒", "Reqable 已於稍早啟動並正在監聽連接埠 " + proxyPort + "。", PromptLevel.Working);
+                    EmitLog(LogLevel.Info, "[3/6] Reqable 抓包代理已就緒 (連接埠 " + proxyPort + ")。");
+                }
 
                 // 6. Step 4: Configure Android global proxy to Reqable LAN IP:port
                 string proxyAddr = proxyHost + ":" + proxyPort;
@@ -2379,7 +2425,215 @@ namespace FgoTwChaldeaExporter
             return defaultPort;
         }
 
-        private static string ComputeAndroidCertHashOld(string certPath)
+        private static string TryResolveLocalReqableCert(string reqableDataDir, string defaultCertPath, out string sourceLabel)
+        {
+            sourceLabel = null;
+
+            // Tier 1a: Standard reqable-root.crt file
+            if (IsValidX509CertFile(defaultCertPath))
+            {
+                sourceLabel = "本機憑證檔 (" + Path.GetFileName(defaultCertPath) + ")";
+                return defaultCertPath;
+            }
+
+            // Tier 1b: Any *.crt / *.pem in %APPDATA%\Reqable\certificate whose Subject mentions Reqable
+            try
+            {
+                string certDir = Path.Combine(reqableDataDir, "certificate");
+                if (Directory.Exists(certDir))
+                {
+                    List<string> candidates = new List<string>();
+                    candidates.AddRange(Directory.GetFiles(certDir, "*.crt"));
+                    candidates.AddRange(Directory.GetFiles(certDir, "*.pem"));
+                    candidates.AddRange(Directory.GetFiles(certDir, "*.cer"));
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        try
+                        {
+                            X509Certificate2 c = new X509Certificate2(candidates[i]);
+                            if (!string.IsNullOrEmpty(c.Subject) &&
+                                c.Subject.IndexOf("Reqable", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                sourceLabel = "本機憑證檔 (" + Path.GetFileName(candidates[i]) + ")";
+                                return candidates[i];
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            // Tier 2: Read-only lookup from Windows Root Certificate Store (no admin rights required)
+            string exportedPath = ExportReqableCertFromWindowsStore(defaultCertPath);
+            if (!string.IsNullOrEmpty(exportedPath))
+            {
+                sourceLabel = "Windows 根憑證存放區自動匯出";
+                return exportedPath;
+            }
+
+            return null;
+        }
+
+        private static bool IsValidX509CertFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+                X509Certificate2 cert = new X509Certificate2(path);
+                return cert.RawData != null && cert.RawData.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static string ExportReqableCertFromWindowsStore(string preferredTargetPath)
+        {
+            X509Certificate2 best = null;
+            DateTime now = DateTime.Now;
+            StoreLocation[] locations = new StoreLocation[] { StoreLocation.CurrentUser, StoreLocation.LocalMachine };
+
+            for (int l = 0; l < locations.Length; l++)
+            {
+                X509Store store = null;
+                try
+                {
+                    store = new X509Store(StoreName.Root, locations[l]);
+                    store.Open(OpenFlags.ReadOnly);
+                    X509Certificate2Collection certs = store.Certificates;
+                    for (int i = 0; i < certs.Count; i++)
+                    {
+                        X509Certificate2 c = certs[i];
+                        string subj = c.Subject ?? "";
+                        if (subj.IndexOf("Reqable CA", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            subj.IndexOf("O=Reqable", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            subj.IndexOf("O=\"Reqable", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            continue;
+                        }
+
+                        if (best == null)
+                        {
+                            best = new X509Certificate2(c.RawData);
+                        }
+                        else
+                        {
+                            bool bestValid = best.NotAfter > now;
+                            bool candValid = c.NotAfter > now;
+                            if ((candValid && !bestValid) || (candValid == bestValid && c.NotAfter > best.NotAfter))
+                            {
+                                best = new X509Certificate2(c.RawData);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (store != null)
+                    {
+                        try { store.Close(); } catch { }
+                    }
+                }
+            }
+
+            if (best == null) return null;
+            return WritePemCertToPath(best, preferredTargetPath);
+        }
+
+        private static string TryDownloadReqableCertFromProxy(int proxyPort, string preferredTargetPath)
+        {
+            string[] urls = new string[]
+            {
+                "http://reqable.com/cert",
+                "http://cert.reqable.com/",
+                "http://reqable.com/cert/pem"
+            };
+
+            for (int i = 0; i < urls.Length; i++)
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(urls[i]);
+                    req.Proxy = new WebProxy("127.0.0.1", proxyPort);
+                    req.Timeout = 5000;
+                    req.ReadWriteTimeout = 5000;
+                    req.Method = "GET";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream s = resp.GetResponseStream())
+                    {
+                        if (s == null) continue;
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            byte[] buf = new byte[4096];
+                            int read;
+                            while ((read = s.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                ms.Write(buf, 0, read);
+                                if (ms.Length > 65536) break;
+                            }
+                            byte[] data = ms.ToArray();
+                            if (data.Length < 100) continue;
+
+                            X509Certificate2 cert = new X509Certificate2(data);
+                            if (cert.RawData != null && cert.RawData.Length > 0)
+                            {
+                                string written = WritePemCertToPath(cert, preferredTargetPath);
+                                if (!string.IsNullOrEmpty(written)) return written;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string WritePemCertToPath(X509Certificate2 cert, string preferredTargetPath)
+        {
+            string pem = FormatPemCertificate(cert);
+            if (!string.IsNullOrEmpty(preferredTargetPath))
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(preferredTargetPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    WriteUtf8NoBom(preferredTargetPath, pem);
+                    return preferredTargetPath;
+                }
+                catch { }
+            }
+
+            try
+            {
+                string fallback = Path.Combine(Path.GetTempPath(), "fgo_reqable_root.crt");
+                WriteUtf8NoBom(fallback, pem);
+                return fallback;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string FormatPemCertificate(X509Certificate2 cert)
+        {
+            string b64 = Convert.ToBase64String(cert.RawData);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("-----BEGIN CERTIFICATE-----\n");
+            for (int i = 0; i < b64.Length; i += 64)
+            {
+                int len = Math.Min(64, b64.Length - i);
+                sb.Append(b64, i, len);
+                sb.Append('\n');
+            }
+            sb.Append("-----END CERTIFICATE-----\n");
+            return sb.ToString();
+        }
+
+        public static string ComputeAndroidCertHashOld(string certPath)
         {
             X509Certificate2 cert = new X509Certificate2(certPath);
             using (MD5 md5 = MD5.Create())
