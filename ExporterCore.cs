@@ -103,6 +103,40 @@ namespace FgoTwChaldeaExporter
         public int CollectionCount;
         public int CommandCodeCount;
         public int QuestCount;
+        public bool HasPreviousSummary;
+        public int PrevServantCount;
+        public int PrevItemCount;
+        public int PrevCollectionCount;
+        public int PrevCommandCodeCount;
+        public int PrevQuestCount;
+
+        public static string FormatDeltaSuffix(int current, int previous, bool hasPrevious)
+        {
+            if (!hasPrevious) return "";
+            int diff = current - previous;
+            if (diff > 0) return " (+" + diff + ")";
+            if (diff < 0) return " (" + diff + ")";
+            return "";
+        }
+
+        public string FormatSummaryLine()
+        {
+            bool anyDiff = HasPreviousSummary &&
+                (ServantCount != PrevServantCount ||
+                 ItemCount != PrevItemCount ||
+                 CollectionCount != PrevCollectionCount ||
+                 CommandCodeCount != PrevCommandCodeCount ||
+                 QuestCount != PrevQuestCount);
+            string unchangedTag = (HasPreviousSummary && !anyDiff) ? "（與前次匯出一致）" : "";
+            return string.Format(
+                "從者/禮裝 {0} 筆{1}｜道具 {2} 種{3}｜圖鑑 {4} 筆{5}｜指令紋章 {6} 筆{7}｜關卡 {8} 筆{9}{10}",
+                ServantCount, FormatDeltaSuffix(ServantCount, PrevServantCount, HasPreviousSummary),
+                ItemCount, FormatDeltaSuffix(ItemCount, PrevItemCount, HasPreviousSummary),
+                CollectionCount, FormatDeltaSuffix(CollectionCount, PrevCollectionCount, HasPreviousSummary),
+                CommandCodeCount, FormatDeltaSuffix(CommandCodeCount, PrevCommandCodeCount, HasPreviousSummary),
+                QuestCount, FormatDeltaSuffix(QuestCount, PrevQuestCount, HasPreviousSummary),
+                unchangedTag);
+        }
     }
 
     internal class RestoreState
@@ -364,6 +398,176 @@ namespace FgoTwChaldeaExporter
             return true;
         }
 
+        public bool RunEmergencyNetworkCleanup(string explicitLdPlayerDir, int instanceIndex, bool noRelaunch)
+        {
+            _cancelRequested = false;
+            _restored = false;
+            _activeState = null;
+            ResetCurrentRunLog();
+            EmitStage(10, "急救還原：偵測模擬器與 ADB", "正在尋找目標雷電模擬器實例並連線 ADB...", PromptLevel.Working);
+            EmitLog(LogLevel.Step, "開始執行「無狀態檔強制急救還原」（模擬器編號 " + instanceIndex + "）...");
+
+            string ldDir = FindLdPlayerDir(explicitLdPlayerDir);
+            if (string.IsNullOrEmpty(ldDir))
+            {
+                EmitStage(0, "急救還原失敗", "找不到雷電模擬器安裝路徑，請先在「程式路徑設定...」指定位置。", PromptLevel.Error);
+                EmitLog(LogLevel.Error, "找不到雷電模擬器 (LDPlayer) 安裝路徑。");
+                return false;
+            }
+
+            string ldConsole = Path.Combine(ldDir, "ldconsole.exe");
+            string configPath = Path.Combine(ldDir, "vms", "config", string.Format("leidian{0}.config", instanceIndex));
+            string adbExe = Path.Combine(ldDir, "adb.exe");
+            if (!File.Exists(adbExe))
+            {
+                adbExe = FindPreferredAdbExe(ldDir, null);
+            }
+            if (string.IsNullOrEmpty(adbExe) || !File.Exists(adbExe))
+            {
+                EmitStage(0, "急救還原失敗", "找不到 adb.exe，無法連線至模擬器。", PromptLevel.Error);
+                EmitLog(LogLevel.Error, "找不到 adb.exe（預期路徑: " + Path.Combine(ldDir, "adb.exe") + "）。");
+                return false;
+            }
+
+            EmitLog(LogLevel.Info, "目標雷電模擬器: " + ldDir + " (編號 " + instanceIndex + ")");
+
+            string portConflict = DetectAdbPortConflict(instanceIndex);
+            if (!string.IsNullOrEmpty(portConflict))
+            {
+                int adbPort = 5555 + instanceIndex * 2;
+                string conflictMsg = string.Format(
+                    "偵測到雷電模擬器預設 ADB 連接埠 127.0.0.1:{0} 正被其他程式占用：{1}。\n這會導致模擬器無法建立 ADB 連線（顯示 offline）。\n請先關閉占用該連接埠的程式（或切換其他多開編號）後再重試。",
+                    adbPort, portConflict);
+                EmitStage(0, "ADB 連接埠被其他程式占用", conflictMsg.Replace("\n", " "), PromptLevel.Error);
+                EmitLog(LogLevel.Error, conflictMsg);
+                SaveCurrentRunLogRotated();
+                return false;
+            }
+
+            bool wasRunning = IsEmulatorRunning(ldConsole, instanceIndex);
+            string serial = null;
+            bool configHasAdbEnabled = false;
+            if (File.Exists(configPath))
+            {
+                try
+                {
+                    string preCfg = File.ReadAllText(configPath, Encoding.UTF8);
+                    configHasAdbEnabled = (ReadJsonInt(preCfg, "basicSettings.adbDebug", 0) != 0);
+                }
+                catch { }
+            }
+
+            if (wasRunning && configHasAdbEnabled)
+            {
+                EmitStage(25, "急救還原：嘗試直連 ADB", "模擬器執行中且已開啟 ADB，正在直接連線...", PromptLevel.Working);
+                serial = TryResolveOnlineSerialForRestore(adbExe, instanceIndex, null, 6);
+            }
+
+            bool tempEnabledConfig = false;
+            RestoreState tempState = null;
+
+            try
+            {
+                if (string.IsNullOrEmpty(serial))
+                {
+                    if (!File.Exists(configPath))
+                    {
+                        EmitStage(0, "急救還原失敗", "找不到模擬器設定檔 (" + Path.GetFileName(configPath) + ")，無法自動開啟 ADB。", PromptLevel.Error);
+                        EmitLog(LogLevel.Error, "找不到模擬器設定檔: " + configPath);
+                        return false;
+                    }
+
+                    EmitStage(30, "急救還原：自動暫時開啟 ADB / Root", "目前模擬器未連線 ADB，正在暫時開啟 ADB 偵錯並啟動模擬器以清除殘留代理...", PromptLevel.Working);
+                    EmitLog(LogLevel.Info, "目標模擬器目前未連線 ADB（可能未開機或 ADB 偵錯關閉），將自動暫時啟用 ADB / Root 清理並於結束後還原原始設定。");
+
+                    string cfgText = File.ReadAllText(configPath, Encoding.UTF8);
+                    int origAdb = ReadJsonInt(cfgText, "basicSettings.adbDebug", 0);
+                    bool origRoot = ReadJsonBool(cfgText, "basicSettings.rootMode", false);
+                    bool origSys = ReadJsonBool(cfgText, "basicSettings.standaloneSysVmdk", false);
+
+                    tempState = new RestoreState();
+                    tempState.LdPlayerDir = ldDir;
+                    tempState.AdbExe = adbExe;
+                    tempState.InstanceIndex = instanceIndex;
+                    tempState.ConfigPath = configPath;
+                    tempState.WasEmulatorRunning = wasRunning;
+                    tempState.OriginalAdbDebug = origAdb;
+                    tempState.OriginalRootMode = origRoot;
+                    tempState.OriginalStandaloneSysVmdk = origSys;
+                    tempState.CreatedAt = DateTime.Now.ToString("o");
+                    _activeState = tempState;
+
+                    if (origAdb != 1 || !origRoot)
+                    {
+                        tempState.ChangedConfig = true;
+                        SaveState(_stateFilePath, tempState);
+                        tempEnabledConfig = true;
+
+                        if (wasRunning)
+                        {
+                            EmitLog(LogLevel.Info, "正在關閉模擬器以套用暫時 ADB / Root 設定...");
+                            QuitEmulatorAndWait(ldConsole, instanceIndex, 40);
+                        }
+
+                        WriteAndVerifyLdConfig(configPath, 1, true, null);
+                        EmitLog(LogLevel.Info, "已暫時開啟 " + Path.GetFileName(configPath) + " 的 ADB 偵錯與 Root（原始值: adbDebug=" + origAdb + ", rootMode=" + origRoot.ToString().ToLowerInvariant() + "）。");
+                    }
+
+                    if (!IsEmulatorRunning(ldConsole, instanceIndex))
+                    {
+                        RunProcess(adbExe, "disconnect 127.0.0.1:" + (5555 + instanceIndex * 2), 4000);
+                        EmitLog(LogLevel.Info, "正在啟動雷電模擬器進行急救清理...");
+                        RunProcess(ldConsole, string.Format("launch --index {0}", instanceIndex), 15000);
+                    }
+
+                    EmitStage(48, "急救還原：等待模擬器開機與 ADB 就緒", "正在等待模擬器開機完成並連線 ADB...", PromptLevel.Working);
+                    serial = WaitForEmulatorAdbAndBoot(adbExe, instanceIndex, 90);
+                    tempState.Serial = serial;
+                    if (tempEnabledConfig) SaveState(_stateFilePath, tempState);
+                }
+
+                EmitLog(LogLevel.Info, "已連線目標模擬器 ADB: " + serial);
+
+                EmitStage(65, "急救還原：清除全域代理", "正在清空全部 5 個 Android 全域代理設定並寫入磁碟...", PromptLevel.Working);
+                ClearAndroidGlobalProxy(adbExe, serial);
+                EmitLog(LogLevel.Info, "已清空模擬器全部 5 個全域代理鍵（http_proxy / global_http_proxy_host / port / exclusion_list / pac_url）並執行 sync。");
+
+                EmitStage(78, "急救還原：移除 ADB 通道轉發", "正在移除 " + serial + " 的全部 adb reverse 規則...", PromptLevel.Working);
+                RunProcess(adbExe, string.Format("-s {0} reverse --remove-all", serial), 10000);
+                EmitLog(LogLevel.Info, "已移除 " + serial + " 的全部 adb reverse 規則。");
+
+                EmitStage(88, "急救還原：卸載暫時憑證", "正在嘗試卸載暫時系統憑證掛載 (tmpfs / APEX)...", PromptLevel.Working);
+                UnmountTempCertsOnSerial(adbExe, serial);
+                EmitLog(LogLevel.Info, "已嘗試卸載暫時系統憑證掛載 (tmpfs / Android 14 APEX)。");
+
+                if (tempEnabledConfig)
+                {
+                    EmitStage(94, "急救還原：還原模擬器原始設定", "正在還原雷電模擬器原始 ADB / Root 設定...", PromptLevel.Working);
+                    SafeRestoreAll(noRelaunch);
+                }
+
+                EmitStage(100, "急救還原完成！", "已清除模擬器全域代理、adb reverse 與暫時憑證掛載，並維持原始模擬器設定。", PromptLevel.Success);
+                EmitLog(LogLevel.Success, "無狀態檔急救還原完成！");
+                SaveCurrentRunLogRotated();
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                if (tempEnabledConfig) SafeRestoreAll(noRelaunch);
+                EmitStage(0, "已取消急救還原", "已中止急救還原並回復原始設定。", PromptLevel.Warning);
+                SaveCurrentRunLogRotated();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                if (tempEnabledConfig) SafeRestoreAll(noRelaunch);
+                EmitStage(0, "急救還原失敗", "發生錯誤：" + ex.Message, PromptLevel.Error);
+                EmitLog(LogLevel.Error, "急救還原失敗: " + ex.Message);
+                SaveCurrentRunLogRotated();
+                return false;
+            }
+        }
+
         public ExportResult RunSanitizeExistingFile(string inputPath, string outputDir)
         {
             ExportResult res = new ExportResult();
@@ -392,8 +596,10 @@ namespace FgoTwChaldeaExporter
 
                 Directory.CreateDirectory(outputDir);
                 string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                string sanitizedTimestampFile = Path.Combine(outputDir, string.Format("fgo_tw_toplogin_sanitized_{0}.json", stamp));
+                string sanitizedTimestampFile = Path.Combine(outputDir, string.Format("fgo_toplogin_sanitized_{0}.json", stamp));
                 string sanitizedLatestFile = Path.Combine(outputDir, "latest_toplogin_sanitized.json");
+
+                TryLoadPreviousSummary(sanitizedLatestFile, res);
 
                 WriteUtf8NoBom(sanitizedTimestampFile, sanitizedJson);
                 WriteUtf8NoBom(sanitizedLatestFile, sanitizedJson);
@@ -406,6 +612,7 @@ namespace FgoTwChaldeaExporter
 
                 EmitStage(100, "去敏匯出完成", "已產出乾淨的 Chaldea JSON（未輸出原始抓包檔）。※ 安全提醒：檔案切勿任意外傳給第三方，如造成損失後果自負！", PromptLevel.Success);
                 EmitLog(LogLevel.Success, "去敏完成！共剔除 " + removedCount + " 處敏感欄位，輸出至: " + sanitizedLatestFile);
+                EmitLog(LogLevel.Info, "資料摘要：" + res.FormatSummaryLine());
                 EmitLog(LogLevel.Warn, "【安全提醒】請妥善保管匯出檔案，切勿任意外傳給第三方；如造成任何損失，後果自負。");
             }
             catch (Exception ex)
@@ -580,6 +787,18 @@ namespace FgoTwChaldeaExporter
                 }
                 catch { }
 
+                if (File.Exists(configPath))
+                {
+                    string portConflict = DetectAdbPortConflict(opts.InstanceIndex);
+                    if (!string.IsNullOrEmpty(portConflict))
+                    {
+                        int adbPort = 5555 + opts.InstanceIndex * 2;
+                        throw new Exception(string.Format(
+                            "偵測到雷電模擬器預設 ADB 連接埠 127.0.0.1:{0} 正被其他程式占用：{1}。這會導致雷電模擬器無法建立 ADB 連線（顯示 offline），請先關閉該程式（或改用其他多開編號）後再重試。",
+                            adbPort, portConflict));
+                    }
+                }
+
                 // 2. Load existing restore state or create new state
                 RestoreState state = null;
                 if (File.Exists(_stateFilePath))
@@ -643,10 +862,7 @@ namespace FgoTwChaldeaExporter
                         QuitEmulatorAndWait(ldConsole, opts.InstanceIndex, 40);
                     }
 
-                    string updatedCfg = File.ReadAllText(configPath, Encoding.UTF8);
-                    updatedCfg = SetJsonInt(updatedCfg, "basicSettings.adbDebug", 1);
-                    updatedCfg = SetJsonBool(updatedCfg, "basicSettings.rootMode", true);
-                    WriteUtf8NoBom(configPath, updatedCfg);
+                    WriteAndVerifyLdConfig(configPath, 1, true, null);
                     state.ChangedConfig = true;
                     SaveState(_stateFilePath, state);
 
@@ -791,6 +1007,11 @@ namespace FgoTwChaldeaExporter
                 string fgoPkg = DetectFgoPackage(adbExe, serial, opts.Server, opts.FgoPackage);
                 if (string.IsNullOrEmpty(fgoPkg))
                 {
+                    string otherServers = DetectOtherInstalledFgoServers(adbExe, serial, opts.Server);
+                    if (!string.IsNullOrEmpty(otherServers))
+                    {
+                        throw new Exception("在模擬器中找不到 FGO " + serverName + " 應用程式，但偵測到模擬器內安裝了：" + otherServers + "。\n請將上方的「遊戲伺服器」切換為對應區服後再試。");
+                    }
                     throw new Exception("在模擬器中找不到 FGO " + serverName + " 應用程式（預期套件：" + string.Join(" / ", GetServerPackages(opts.Server)) + "），請確認已安裝或選擇正確的伺服器。");
                 }
                 EmitLog(LogLevel.Info, "偵測到 FGO " + serverName + " 套件: " + fgoPkg);
@@ -877,6 +1098,8 @@ namespace FgoTwChaldeaExporter
                     string sanitizedTimestampFile = Path.Combine(opts.OutputDir, string.Format("fgo_{0}_toplogin_sanitized_{1}.json", serverCode, stamp));
                     string sanitizedLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_sanitized.json", serverCode));
 
+                    TryLoadPreviousSummary(sanitizedLatestFile, result);
+
                     WriteUtf8NoBom(sanitizedTimestampFile, sanitizedJson);
                     WriteUtf8NoBom(sanitizedLatestFile, sanitizedJson);
 
@@ -896,6 +1119,8 @@ namespace FgoTwChaldeaExporter
                     string rawLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_chaldea.txt", serverCode));
                     string jsonLatestFile = Path.Combine(opts.OutputDir, string.Format("latest_{0}_toplogin_chaldea.json", serverCode));
 
+                    TryLoadPreviousSummary(jsonLatestFile, result);
+
                     WriteUtf8NoBom(rawTimestampFile, capturedRaw);
                     WriteUtf8NoBom(rawLatestFile, capturedRaw);
                     WriteUtf8NoBom(jsonTimestampFile, capturedJson);
@@ -912,8 +1137,7 @@ namespace FgoTwChaldeaExporter
                     EmitLog(LogLevel.Info, "解碼 JSON:  " + jsonLatestFile);
                 }
 
-                EmitLog(LogLevel.Info, string.Format("資料摘要：從者/禮裝 {0} 筆｜道具 {1} 種｜圖鑑 {2} 筆｜指令紋章 {3} 筆｜關卡 {4} 筆",
-                    result.ServantCount, result.ItemCount, result.CollectionCount, result.CommandCodeCount, result.QuestCount));
+                EmitLog(LogLevel.Info, "資料摘要：" + result.FormatSummaryLine());
 
                 result.Success = true;
             }
@@ -2021,6 +2245,37 @@ namespace FgoTwChaldeaExporter
             catch { }
         }
 
+        internal static void TryLoadPreviousSummary(string previousJsonPath, ExportResult target)
+        {
+            if (target == null || string.IsNullOrEmpty(previousJsonPath)) return;
+            target.HasPreviousSummary = false;
+            try
+            {
+                if (!File.Exists(previousJsonPath)) return;
+                FileInfo fi = new FileInfo(previousJsonPath);
+                if (fi.Length <= 2 || fi.Length > 64 * 1024 * 1024) return;
+                string json = File.ReadAllText(previousJsonPath, Encoding.UTF8);
+                if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(json.Trim())) return;
+
+                ExportResult prev = new ExportResult();
+                PopulateSummary(json, prev);
+                // Require at least one valid core count so empty/corrupt/old-format JSON degrades cleanly
+                if (prev.ServantCount > 0 || prev.ItemCount > 0 || prev.CollectionCount > 0 || prev.QuestCount > 0)
+                {
+                    target.HasPreviousSummary = true;
+                    target.PrevServantCount = prev.ServantCount;
+                    target.PrevItemCount = prev.ItemCount;
+                    target.PrevCollectionCount = prev.CollectionCount;
+                    target.PrevCommandCodeCount = prev.CommandCodeCount;
+                    target.PrevQuestCount = prev.QuestCount;
+                }
+            }
+            catch
+            {
+                target.HasPreviousSummary = false;
+            }
+        }
+
         private static int GetArrayCount(Dictionary<string, object> dict, string key)
         {
             if (dict == null || !dict.ContainsKey(key)) return 0;
@@ -2132,11 +2387,11 @@ namespace FgoTwChaldeaExporter
                         }
                         else if (chkOut.IndexOf("STILL_EXISTS", StringComparison.Ordinal) >= 0)
                         {
-                            EmitLog(LogLevel.Warn, "系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + " 仍存在，將保留 restore_state.json，請稍後在模擬器開啟並啟用 Root／系統碟可寫入時點擊「手動還原設定」。");
+                            EmitLog(LogLevel.Warn, "系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + " 仍存在，將保留 restore_state.json，請稍後在模擬器開啟並啟用 Root／系統碟可寫入時點擊「修復模擬器網路」。");
                         }
                         else
                         {
-                            EmitLog(LogLevel.Warn, "無法透過 ADB 確認系統碟憑證 " + st.InstalledCertFileName + " 是否已移除，將保留 restore_state.json 供稍後點擊「手動還原設定」。");
+                            EmitLog(LogLevel.Warn, "無法透過 ADB 確認系統碟憑證 " + st.InstalledCertFileName + " 是否已移除，將保留 restore_state.json 供稍後點擊「修復模擬器網路」。");
                         }
                     }
                     catch (Exception ex)
@@ -2161,7 +2416,7 @@ namespace FgoTwChaldeaExporter
             }
             else if (persistentCertPending)
             {
-                EmitLog(LogLevel.Warn, "目前無法透過 ADB 連線模擬器以刪除系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + "，請稍後開啟模擬器再點擊「手動還原設定」。");
+                EmitLog(LogLevel.Warn, "目前無法透過 ADB 連線模擬器以刪除系統碟憑證 /system/etc/security/cacerts/" + st.InstalledCertFileName + "，請稍後開啟模擬器再點擊「修復模擬器網路」。");
             }
 
             // 2. Close Reqable if started by us, restore capture_config & Windows system proxy
@@ -2234,11 +2489,7 @@ namespace FgoTwChaldeaExporter
                         QuitEmulatorAndWait(ldConsole, st.InstanceIndex, 40);
                     }
 
-                    string cfgText = File.ReadAllText(st.ConfigPath, Encoding.UTF8);
-                    cfgText = SetJsonInt(cfgText, "basicSettings.adbDebug", st.OriginalAdbDebug);
-                    cfgText = SetJsonBool(cfgText, "basicSettings.rootMode", st.OriginalRootMode);
-                    cfgText = SetJsonBool(cfgText, "basicSettings.standaloneSysVmdk", st.OriginalStandaloneSysVmdk);
-                    WriteUtf8NoBom(st.ConfigPath, cfgText);
+                    WriteAndVerifyLdConfig(st.ConfigPath, st.OriginalAdbDebug, st.OriginalRootMode, st.OriginalStandaloneSysVmdk);
 
                     EmitLog(LogLevel.Info, string.Format("已還原 {0}: adbDebug={1}, rootMode={2}, standaloneSysVmdk={3}",
                         Path.GetFileName(st.ConfigPath),
@@ -2254,7 +2505,7 @@ namespace FgoTwChaldeaExporter
                 }
                 catch (Exception ex)
                 {
-                    EmitLog(LogLevel.Error, "還原模擬器設定檔失敗: " + ex.Message + "（可稍後點擊「手動還原」重試）");
+                    EmitLog(LogLevel.Error, "還原模擬器設定檔失敗: " + ex.Message + "（可稍後點擊「修復模擬器網路」重試）");
                     return;
                 }
             }
@@ -2270,8 +2521,22 @@ namespace FgoTwChaldeaExporter
             }
             else
             {
-                EmitLog(LogLevel.Warn, "其餘設定已還原，但因系統碟憑證尚未確認移除，已保留 restore_state.json 供稍後點擊「手動還原設定」再次清理。");
+                EmitLog(LogLevel.Warn, "其餘設定已還原，但因系統碟憑證尚未確認移除，已保留 restore_state.json 供稍後點擊「修復模擬器網路」再次清理。");
             }
+        }
+
+        private void UnmountTempCertsOnSerial(string adbExe, string serial)
+        {
+            try
+            {
+                RunProcess(
+                    adbExe,
+                    string.Format(
+                        "-s {0} shell \"su -c 'if [ -d /apex/com.android.conscrypt/cacerts ]; then for Z in $(pidof zygote 2>/dev/null) $(pidof zygote64 2>/dev/null); do nsenter --mount=/proc/$Z/ns/mnt -- umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; done; umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; fi; umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"",
+                        serial),
+                    15000);
+            }
+            catch { }
         }
 
         private void ClearAndroidGlobalProxy(string adbExe, string serial)
@@ -2544,6 +2809,10 @@ namespace FgoTwChaldeaExporter
                 }
                 else
                 {
+                    if (txt.IndexOf(expectedTcp + "\toffline", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        RunProcess(adbExe, "disconnect " + expectedTcp, 4000);
+                    }
                     RunProcess(adbExe, "connect " + expectedTcp, 4000);
                 }
 
@@ -2578,16 +2847,131 @@ namespace FgoTwChaldeaExporter
 
             ProcessResult res = RunProcess(adbExe, string.Format("-s {0} shell pm list packages", serial), 15000);
             string output = res.StdOut ?? "";
+            return MatchServerPackageInPmOutput(output, server);
+        }
+
+        internal static string MatchServerPackageInPmOutput(string pmOutput, FgoServer server)
+        {
+            if (string.IsNullOrEmpty(pmOutput)) return null;
             string[] candidates = GetServerPackages(server);
             for (int i = 0; i < candidates.Length; i++)
             {
                 // Exact line match so com.aniplex.fategrandorder does not accidentally match .en or .tw
-                if (Regex.IsMatch(output, @"^package:" + Regex.Escape(candidates[i]) + @"\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase))
+                if (Regex.IsMatch(pmOutput, @"^package:" + Regex.Escape(candidates[i]) + @"\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase))
                 {
                     return candidates[i];
                 }
             }
             return null;
+        }
+
+        internal static string DetectOtherInstalledFgoServersInPmOutput(string pmOutput, FgoServer excludedServer)
+        {
+            if (string.IsNullOrEmpty(pmOutput)) return null;
+            FgoServer[] allServers = new FgoServer[] { FgoServer.TW, FgoServer.CN, FgoServer.JP, FgoServer.NA, FgoServer.KR };
+            List<string> found = new List<string>();
+            for (int i = 0; i < allServers.Length; i++)
+            {
+                if (allServers[i] == excludedServer) continue;
+                string matchedPkg = MatchServerPackageInPmOutput(pmOutput, allServers[i]);
+                if (!string.IsNullOrEmpty(matchedPkg))
+                {
+                    found.Add(GetServerDisplayName(allServers[i]) + " (" + matchedPkg + ")");
+                }
+            }
+            return found.Count > 0 ? string.Join("、", found.ToArray()) : null;
+        }
+
+        private string DetectOtherInstalledFgoServers(string adbExe, string serial, FgoServer excludedServer)
+        {
+            try
+            {
+                ProcessResult res = RunProcess(adbExe, string.Format("-s {0} shell pm list packages", serial), 15000);
+                return DetectOtherInstalledFgoServersInPmOutput(res.StdOut ?? "", excludedServer);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static bool IsLdPlayerAdbProcessName(string procName)
+        {
+            if (string.IsNullOrEmpty(procName)) return false;
+            string p = procName.Trim();
+            if (p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                p = p.Substring(0, p.Length - 4);
+            }
+            return p.Equals("dnplayer", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("ldconsole", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("Ld9BoxHeadless", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("LdBoxHeadless", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("LdVBoxHeadless", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("Ld9BoxSVC", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("LdBoxSVC", StringComparison.OrdinalIgnoreCase) ||
+                   p.Equals("VBoxHeadless", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string ParseAdbPortConflictFromNetstat(string netstatOutput, int adbPort, Func<int, string> pidNameResolver)
+        {
+            if (string.IsNullOrEmpty(netstatOutput) || adbPort <= 0) return null;
+            string portToken = ":" + adbPort.ToString();
+            string[] lines = netstatOutput.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (!line.StartsWith("TCP", StringComparison.OrdinalIgnoreCase)) continue;
+                string[] parts = Regex.Split(line, @"\s+");
+                if (parts.Length < 5) continue;
+                string localAddr = parts[1];
+                string state = parts[3];
+                if (!state.Equals("LISTENING", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!localAddr.EndsWith(portToken, StringComparison.Ordinal)) continue;
+
+                int pid;
+                if (!int.TryParse(parts[parts.Length - 1], out pid) || pid <= 0) continue;
+
+                string procName = null;
+                if (pidNameResolver != null)
+                {
+                    try { procName = pidNameResolver(pid); } catch { }
+                }
+                if (IsLdPlayerAdbProcessName(procName)) continue;
+
+                return string.IsNullOrEmpty(procName)
+                    ? ("PID " + pid)
+                    : (procName + ".exe (PID " + pid + ")");
+            }
+            return null;
+        }
+
+        private static string DetectAdbPortConflict(int instanceIndex)
+        {
+            try
+            {
+                int adbPort = 5555 + instanceIndex * 2;
+                ProcessResult res = RunProcess("netstat.exe", "-ano -p TCP", 5000);
+                if (res == null || string.IsNullOrEmpty(res.StdOut)) return null;
+                return ParseAdbPortConflictFromNetstat(res.StdOut, adbPort, delegate(int pid)
+                {
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(pid))
+                        {
+                            return p.ProcessName;
+                        }
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                });
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private string WaitForEmulatorAdbAndBoot(string adbExe, int index, int timeoutSec)
@@ -2596,13 +2980,22 @@ namespace FgoTwChaldeaExporter
             string expectedTcpSerial = "127.0.0.1:" + (5555 + index * 2);
             DateTime deadline = DateTime.Now.AddSeconds(timeoutSec);
             string selectedSerial = null;
+            int loopCount = 0;
+            bool restartedAdbServer = false;
 
             EmitLog(LogLevel.Info, "等待模擬器開機與 ADB 就緒...");
             while (DateTime.Now < deadline)
             {
                 CheckCancelled();
+                loopCount++;
                 ProcessResult devs = RunProcess(adbExe, "devices", 10000);
                 string txt = devs.StdOut ?? "";
+
+                if (txt.IndexOf(expectedTcpSerial + "\toffline", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    RunProcess(adbExe, "disconnect " + expectedTcpSerial, 4000);
+                }
+
                 if (txt.IndexOf(expectedEmulatorSerial + "\tdevice", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     selectedSerial = expectedEmulatorSerial;
@@ -2613,6 +3006,13 @@ namespace FgoTwChaldeaExporter
                 }
                 else
                 {
+                    if (!restartedAdbServer && (loopCount == 8 || txt.IndexOf(expectedEmulatorSerial + "\toffline", StringComparison.OrdinalIgnoreCase) >= 0))
+                    {
+                        restartedAdbServer = true;
+                        EmitLog(LogLevel.Info, "偵測到 ADB 連線尚未就緒或離線殘留，正在重置 ADB 服務重新偵測...");
+                        RunProcess(adbExe, "kill-server", 6000);
+                        RunProcess(adbExe, "start-server", 8000);
+                    }
                     RunProcess(adbExe, "connect " + expectedTcpSerial, 5000);
                 }
 
@@ -2636,6 +3036,34 @@ namespace FgoTwChaldeaExporter
             return (res.StdOut ?? "").Trim().Equals("running", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static void WriteAndVerifyLdConfig(string configPath, int adbDebug, bool rootMode, bool? standaloneSysVmdk)
+        {
+            // LDPlayer 14 may flush leidianX.config slightly after ldconsole isrunning flips to stop;
+            // re-read, write, wait briefly, and verify the values actually stuck on disk.
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                string cfgText = File.ReadAllText(configPath, Encoding.UTF8);
+                cfgText = SetJsonInt(cfgText, "basicSettings.adbDebug", adbDebug);
+                cfgText = SetJsonBool(cfgText, "basicSettings.rootMode", rootMode);
+                if (standaloneSysVmdk.HasValue)
+                {
+                    cfgText = SetJsonBool(cfgText, "basicSettings.standaloneSysVmdk", standaloneSysVmdk.Value);
+                }
+                WriteUtf8NoBom(configPath, cfgText);
+
+                Thread.Sleep(700);
+                string verify = File.ReadAllText(configPath, Encoding.UTF8);
+                bool adbOk = ReadJsonInt(verify, "basicSettings.adbDebug", -1) == adbDebug;
+                bool rootOk = ReadJsonBool(verify, "basicSettings.rootMode", !rootMode) == rootMode;
+                bool sysOk = !standaloneSysVmdk.HasValue || (ReadJsonBool(verify, "basicSettings.standaloneSysVmdk", !standaloneSysVmdk.Value) == standaloneSysVmdk.Value);
+                if (adbOk && rootOk && sysOk)
+                {
+                    return;
+                }
+                Thread.Sleep(800);
+            }
+        }
+
         private static void QuitEmulatorAndWait(string ldConsole, int index, int timeoutSec)
         {
             RunProcess(ldConsole, string.Format("quit --index {0}", index), 15000);
@@ -2644,7 +3072,8 @@ namespace FgoTwChaldeaExporter
             {
                 if (!IsEmulatorRunning(ldConsole, index))
                 {
-                    Thread.Sleep(1500);
+                    // Allow LDPlayer 14's exiting dnplayer process to finish flushing leidianX.config
+                    Thread.Sleep(2500);
                     return;
                 }
                 Thread.Sleep(1000);

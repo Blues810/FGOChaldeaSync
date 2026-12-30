@@ -22,11 +22,13 @@ namespace FgoTwChaldeaExporter
         public int TimeoutSeconds { get; set; }
         public bool AutoEnterGame { get; set; }
         public bool NoRelaunch { get; set; }
+        public bool AutoCheckUpdate { get; set; }
 
         public GuiSettings()
         {
             CaptureModeIndex = 0;
             AutoEnterGame = true;
+            AutoCheckUpdate = true;
             TimeoutSeconds = 300;
         }
     }
@@ -41,6 +43,17 @@ namespace FgoTwChaldeaExporter
 
         [DllImport("shell32.dll")]
         private static extern void ILFree(IntPtr pidl);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool FlashWindow(IntPtr hWnd, bool bInvert);
+
+        private const int SW_RESTORE = 9;
 
         private readonly string _exeDir;
         private readonly string _defaultOutputDir;
@@ -65,6 +78,10 @@ namespace FgoTwChaldeaExporter
         private NumericUpDown _numTimeout;
         private CheckBox _chkAutoEnter;
         private CheckBox _chkNoRelaunch;
+        private CheckBox _chkAutoCheckUpdate;
+        private LinkLabel _lnkCheckUpdate;
+        private string _discoveredUpdateUrl = null;
+        private volatile bool _isCheckingUpdate = false;
 
         private Button _btnStart;
         private Button _btnCancel;
@@ -108,8 +125,47 @@ namespace FgoTwChaldeaExporter
             this.Shown += OnFormShown;
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            if (Program.ShowExistingInstanceMsg != 0 && m.Msg == Program.ShowExistingInstanceMsg)
+            {
+                BringWindowToFrontSafely();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void BringWindowToFrontSafely()
+        {
+            try
+            {
+                if (this.WindowState == FormWindowState.Minimized)
+                {
+                    this.WindowState = FormWindowState.Normal;
+                    ShowWindow(this.Handle, SW_RESTORE);
+                }
+                this.Show();
+                bool prevTop = this.TopMost;
+                this.TopMost = true;
+                this.BringToFront();
+                this.Activate();
+                bool focused = SetForegroundWindow(this.Handle);
+                this.TopMost = prevTop;
+                if (!focused)
+                {
+                    FlashWindow(this.Handle, true);
+                }
+            }
+            catch { }
+        }
+
         private void OnFormShown(object sender, EventArgs e)
         {
+            if (_chkAutoCheckUpdate != null && _chkAutoCheckUpdate.Checked)
+            {
+                TriggerUpdateCheck(false);
+            }
+
             if (!_isRunning && _engine.HasPendingRestoreState())
             {
                 DialogResult ans = MessageBox.Show(
@@ -125,12 +181,87 @@ namespace FgoTwChaldeaExporter
             }
         }
 
+        private void TriggerUpdateCheck(bool isManual)
+        {
+            if (_isCheckingUpdate) return;
+            _isCheckingUpdate = true;
+
+            if (isManual)
+            {
+                BeginInvokeSafe(delegate()
+                {
+                    _lnkCheckUpdate.Text = "檢查更新中...";
+                    _lnkCheckUpdate.LinkColor = Color.FromArgb(90, 98, 110);
+                });
+            }
+
+            Thread t = new Thread(delegate()
+            {
+                UpdateCheckResult res = null;
+                try
+                {
+                    res = Program.CheckLatestVersion(Program.AppVersion);
+                }
+                finally
+                {
+                    _isCheckingUpdate = false;
+                }
+
+                BeginInvokeSafe(delegate()
+                {
+                    if (res != null && res.Success && res.HasUpdate && !string.IsNullOrEmpty(res.ReleaseUrl))
+                    {
+                        _discoveredUpdateUrl = res.ReleaseUrl;
+                        _lnkCheckUpdate.Text = "發現新版 " + res.LatestTag + "（點此下載）";
+                        _lnkCheckUpdate.LinkColor = Color.FromArgb(217, 72, 15);
+                        _lnkCheckUpdate.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
+                        _toolTip.SetToolTip(_lnkCheckUpdate, "點擊開啟官方 GitHub Release 下載頁面：" + res.ReleaseUrl);
+                        AppendLogUi(LogLevel.Info, "檢查更新：發現官方最新版本 " + res.LatestTag + "（目前為 " + Program.AppVersion + "），請點擊底部連結前往下載。");
+                    }
+                    else if (res != null && res.Success)
+                    {
+                        _discoveredUpdateUrl = null;
+                        _lnkCheckUpdate.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+                        if (isManual)
+                        {
+                            _lnkCheckUpdate.Text = "已是最新版 ✔";
+                            _lnkCheckUpdate.LinkColor = Color.FromArgb(19, 115, 51);
+                            AppendLogUi(LogLevel.Info, "檢查更新：目前已是官方最新版 (" + Program.AppVersion + ")。");
+                        }
+                        else
+                        {
+                            _lnkCheckUpdate.Text = "檢查更新";
+                            _lnkCheckUpdate.LinkColor = Color.FromArgb(25, 118, 210);
+                        }
+                    }
+                    else
+                    {
+                        _discoveredUpdateUrl = null;
+                        _lnkCheckUpdate.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+                        if (isManual)
+                        {
+                            _lnkCheckUpdate.Text = "檢查失敗（點擊重試）";
+                            _lnkCheckUpdate.LinkColor = Color.FromArgb(176, 96, 0);
+                            AppendLogUi(LogLevel.Warn, "檢查更新失敗（不影響正常匯出）：" + (res != null ? res.ErrorMessage : "網路連線異常"));
+                        }
+                        else
+                        {
+                            _lnkCheckUpdate.Text = "檢查更新";
+                            _lnkCheckUpdate.LinkColor = Color.FromArgb(25, 118, 210);
+                        }
+                    }
+                });
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
         private void InitializeUi()
         {
             this.Text = "FGOChaldeaSync " + Program.AppVersion + " — FGO → Chaldea 資料自動匯出工具";
             this.StartPosition = FormStartPosition.CenterScreen;
-            this.ClientSize = new Size(870, 840);
-            this.MinimumSize = new Size(790, 720);
+            this.ClientSize = new Size(900, 868);
+            this.MinimumSize = new Size(820, 740);
             this.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
             this.BackColor = Color.FromArgb(246, 248, 250);
             this.FormClosing += OnFormClosing;
@@ -355,12 +486,21 @@ namespace FgoTwChaldeaExporter
             grpSettings.Controls.Add(_numTimeout);
 
             _chkNoRelaunch = new CheckBox();
-            _chkNoRelaunch.Text = "還原設定後不重啟模擬器";
-            _chkNoRelaunch.Location = new Point(_numTimeout.Right + 24, 202);
+            _chkNoRelaunch.Text = "還原後不重啟模擬器";
+            _chkNoRelaunch.Location = new Point(_numTimeout.Right + 18, 202);
             _chkNoRelaunch.AutoSize = true;
             _chkNoRelaunch.Checked = false;
             _chkNoRelaunch.CheckedChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_chkNoRelaunch);
+
+            _chkAutoCheckUpdate = new CheckBox();
+            _chkAutoCheckUpdate.Text = "啟動時自動檢查更新";
+            _chkAutoCheckUpdate.Location = new Point(_numTimeout.Right + 196, 202);
+            _chkAutoCheckUpdate.AutoSize = true;
+            _chkAutoCheckUpdate.Checked = true;
+            _chkAutoCheckUpdate.CheckedChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
+            grpSettings.Controls.Add(_chkAutoCheckUpdate);
+            _toolTip.SetToolTip(_chkAutoCheckUpdate, "啟動時在背景僅向 GitHub 官方 Releases 查詢版本號（不上傳任何本機或帳號資料，亦不會自動下載覆蓋程式）。");
 
             // Row 7: Auto-enter game checkbox
             _chkAutoEnter = new CheckBox();
@@ -417,12 +557,13 @@ namespace FgoTwChaldeaExporter
             this.Controls.Add(_btnPathSettings);
 
             _btnRestore = new Button();
-            _btnRestore.Text = "手動還原設定";
-            _btnRestore.Location = new Point(this.ClientSize.Width - pad - 134, btnRowY + 3);
-            _btnRestore.Size = new Size(134, 32);
+            _btnRestore.Text = "修復模擬器網路";
+            _btnRestore.Location = new Point(this.ClientSize.Width - pad - 152, btnRowY + 3);
+            _btnRestore.Size = new Size(152, 32);
             _btnRestore.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnRestore.Click += OnRestoreClick;
             this.Controls.Add(_btnRestore);
+            _toolTip.SetToolTip(_btnRestore, "還原模擬器代理、暫時憑證、adb reverse 與模擬器原始設定；若模擬器無法上網可點此一鍵急救修復。");
 
             // 3. Progress & Manual-Step Prompt GroupBox
             GroupBox grpProgress = new GroupBox();
@@ -481,7 +622,7 @@ namespace FgoTwChaldeaExporter
                 PromptLevel.Info);
 
             // 4. Detailed Log GroupBox + Sanitized Diagnostic Log Buttons
-            int footerH = 30;
+            int footerH = 54;
             GroupBox grpLog = new GroupBox();
             grpLog.Text = "詳細執行紀錄（自動保留最近 5 份於 logs/）";
             grpLog.Location = new Point(pad, grpProgress.Bottom + 10);
@@ -520,37 +661,133 @@ namespace FgoTwChaldeaExporter
             _rtbLog.WordWrap = true;
             grpLog.Controls.Add(_rtbLog);
 
-            // 5. Footer Bar (Version, Author, GitHub Latest Release Link)
-            FlowLayoutPanel pnlFooter = new FlowLayoutPanel();
-            pnlFooter.Location = new Point(pad, this.ClientSize.Height - footerH - 4);
-            pnlFooter.Size = new Size(contentW, footerH);
-            pnlFooter.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            pnlFooter.BackColor = Color.Transparent;
-            pnlFooter.FlowDirection = FlowDirection.LeftToRight;
-            pnlFooter.WrapContents = false;
-            pnlFooter.Padding = new Padding(0, 5, 0, 0);
-            this.Controls.Add(pnlFooter);
+            // 5. Footer Bar (Row 1: Version, Author, GitHub, Update Check | Row 2: Chaldea Official Quick Links)
+            Panel pnlFooterWrap = new Panel();
+            pnlFooterWrap.Location = new Point(pad, this.ClientSize.Height - footerH - 4);
+            pnlFooterWrap.Size = new Size(contentW, footerH);
+            pnlFooterWrap.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            pnlFooterWrap.BackColor = Color.Transparent;
+            this.Controls.Add(pnlFooterWrap);
+
+            FlowLayoutPanel pnlFooterRow1 = new FlowLayoutPanel();
+            pnlFooterRow1.Location = new Point(0, 2);
+            pnlFooterRow1.Size = new Size(contentW, 24);
+            pnlFooterRow1.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            pnlFooterRow1.BackColor = Color.Transparent;
+            pnlFooterRow1.FlowDirection = FlowDirection.LeftToRight;
+            pnlFooterRow1.WrapContents = false;
+            pnlFooterWrap.Controls.Add(pnlFooterRow1);
 
             Label lblAbout = new Label();
             lblAbout.Text = string.Format("版本：{0}  ｜  作者：{1}  ｜  官方最新版：", Program.AppVersion, Program.AuthorName);
             lblAbout.AutoSize = true;
-            lblAbout.Margin = new Padding(0, 0, 0, 0);
+            lblAbout.Margin = new Padding(0, 2, 0, 0);
             lblAbout.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
             lblAbout.ForeColor = Color.FromArgb(90, 98, 110);
-            pnlFooter.Controls.Add(lblAbout);
+            pnlFooterRow1.Controls.Add(lblAbout);
 
             LinkLabel lnkGitHub = new LinkLabel();
-            lnkGitHub.Text = Program.GitHubReleasesUrl;
+            lnkGitHub.Text = "GitHub Releases";
             lnkGitHub.AutoSize = true;
-            lnkGitHub.Margin = new Padding(0, 0, 0, 0);
+            lnkGitHub.Margin = new Padding(0, 2, 8, 0);
             lnkGitHub.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
             lnkGitHub.LinkColor = Color.FromArgb(25, 118, 210);
             lnkGitHub.ActiveLinkColor = Color.FromArgb(13, 71, 161);
-            lnkGitHub.LinkClicked += delegate
+            lnkGitHub.LinkClicked += delegate { OpenUrlInBrowser(Program.GitHubReleasesUrl); };
+            _toolTip.SetToolTip(lnkGitHub, Program.GitHubReleasesUrl);
+            pnlFooterRow1.Controls.Add(lnkGitHub);
+
+            Label lblSepUpd = new Label();
+            lblSepUpd.Text = "｜";
+            lblSepUpd.AutoSize = true;
+            lblSepUpd.Margin = new Padding(0, 2, 8, 0);
+            lblSepUpd.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lblSepUpd.ForeColor = Color.FromArgb(150, 158, 170);
+            pnlFooterRow1.Controls.Add(lblSepUpd);
+
+            _lnkCheckUpdate = new LinkLabel();
+            _lnkCheckUpdate.Text = "檢查更新";
+            _lnkCheckUpdate.AutoSize = true;
+            _lnkCheckUpdate.Margin = new Padding(0, 2, 0, 0);
+            _lnkCheckUpdate.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            _lnkCheckUpdate.LinkColor = Color.FromArgb(25, 118, 210);
+            _lnkCheckUpdate.ActiveLinkColor = Color.FromArgb(13, 71, 161);
+            _lnkCheckUpdate.LinkClicked += delegate
             {
-                OpenUrlInBrowser(Program.GitHubReleasesUrl);
+                if (!string.IsNullOrEmpty(_discoveredUpdateUrl))
+                {
+                    OpenUrlInBrowser(_discoveredUpdateUrl);
+                }
+                else
+                {
+                    TriggerUpdateCheck(true);
+                }
             };
-            pnlFooter.Controls.Add(lnkGitHub);
+            _toolTip.SetToolTip(_lnkCheckUpdate, "向 GitHub 官方 Releases 檢查是否有新版本（僅查詢版本號，不上傳任何資料）");
+            pnlFooterRow1.Controls.Add(_lnkCheckUpdate);
+
+            FlowLayoutPanel pnlFooterRow2 = new FlowLayoutPanel();
+            pnlFooterRow2.Location = new Point(0, 28);
+            pnlFooterRow2.Size = new Size(contentW, 24);
+            pnlFooterRow2.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            pnlFooterRow2.BackColor = Color.Transparent;
+            pnlFooterRow2.FlowDirection = FlowDirection.LeftToRight;
+            pnlFooterRow2.WrapContents = false;
+            pnlFooterWrap.Controls.Add(pnlFooterRow2);
+
+            Label lblChaldeaCap = new Label();
+            lblChaldeaCap.Text = "Chaldea 快捷連結：";
+            lblChaldeaCap.AutoSize = true;
+            lblChaldeaCap.Margin = new Padding(0, 2, 4, 0);
+            lblChaldeaCap.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lblChaldeaCap.ForeColor = Color.FromArgb(90, 98, 110);
+            pnlFooterRow2.Controls.Add(lblChaldeaCap);
+
+            LinkLabel lnkChaldeaWeb = new LinkLabel();
+            lnkChaldeaWeb.Text = "網頁版 (chaldea.center)";
+            lnkChaldeaWeb.AutoSize = true;
+            lnkChaldeaWeb.Margin = new Padding(0, 2, 8, 0);
+            lnkChaldeaWeb.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lnkChaldeaWeb.LinkColor = Color.FromArgb(25, 118, 210);
+            lnkChaldeaWeb.LinkClicked += delegate { OpenUrlInBrowser(Program.ChaldeaWebUrl); };
+            _toolTip.SetToolTip(lnkChaldeaWeb, Program.ChaldeaWebUrl);
+            pnlFooterRow2.Controls.Add(lnkChaldeaWeb);
+
+            Label lblSepC1 = new Label();
+            lblSepC1.Text = "｜";
+            lblSepC1.AutoSize = true;
+            lblSepC1.Margin = new Padding(0, 2, 8, 0);
+            lblSepC1.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lblSepC1.ForeColor = Color.FromArgb(150, 158, 170);
+            pnlFooterRow2.Controls.Add(lblSepC1);
+
+            LinkLabel lnkChaldeaPc = new LinkLabel();
+            lnkChaldeaPc.Text = "PC 版官方載點";
+            lnkChaldeaPc.AutoSize = true;
+            lnkChaldeaPc.Margin = new Padding(0, 2, 8, 0);
+            lnkChaldeaPc.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lnkChaldeaPc.LinkColor = Color.FromArgb(25, 118, 210);
+            lnkChaldeaPc.LinkClicked += delegate { OpenUrlInBrowser(Program.ChaldeaPcDownloadUrl); };
+            _toolTip.SetToolTip(lnkChaldeaPc, Program.ChaldeaPcDownloadUrl);
+            pnlFooterRow2.Controls.Add(lnkChaldeaPc);
+
+            Label lblSepC2 = new Label();
+            lblSepC2.Text = "｜";
+            lblSepC2.AutoSize = true;
+            lblSepC2.Margin = new Padding(0, 2, 8, 0);
+            lblSepC2.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lblSepC2.ForeColor = Color.FromArgb(150, 158, 170);
+            pnlFooterRow2.Controls.Add(lblSepC2);
+
+            LinkLabel lnkChaldeaGuide = new LinkLabel();
+            lnkChaldeaGuide.Text = "HTTPS 匯入教學";
+            lnkChaldeaGuide.AutoSize = true;
+            lnkChaldeaGuide.Margin = new Padding(0, 2, 0, 0);
+            lnkChaldeaGuide.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Regular);
+            lnkChaldeaGuide.LinkColor = Color.FromArgb(25, 118, 210);
+            lnkChaldeaGuide.LinkClicked += delegate { OpenUrlInBrowser(Program.ChaldeaImportGuideUrl); };
+            _toolTip.SetToolTip(lnkChaldeaGuide, Program.ChaldeaImportGuideUrl);
+            pnlFooterRow2.Controls.Add(lnkChaldeaGuide);
         }
 
         private void OnCaptureModeSelectedIndexChanged(object sender, EventArgs e)
@@ -860,30 +1097,7 @@ namespace FgoTwChaldeaExporter
                         if (res != null && res.Success)
                         {
                             string mainFile = opts.Sanitize ? res.JsonLatestFile : res.RawLatestFile;
-                            string securityNotice = opts.Sanitize
-                                ? "【安全提醒】雖然已剔除帳號驗證資訊，仍請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！"
-                                : "【嚴正警告】完整模式檔案包含帳號登入驗證資訊（authKey / usk / userId 等），切勿任意外傳給第三方；如因外傳造成帳號遺失或任何損失，後果自負！";
-                            DialogResult openAsk = MessageBox.Show(
-                                this,
-                                string.Format(
-                                    "匯出完成且所有模擬器／代理設定已自動還原！\n\n" +
-                                    "從者／禮裝：{0} 筆\n道具種類：{1} 種\n圖鑑紀錄：{2} 筆\n指令紋章：{3} 筆\n關卡進度：{4} 筆\n" +
-                                    "{5}\n主要匯出檔案：\n{6}\n\n{7}\n\n要立即開啟匯出資料夾嗎？",
-                                    res.ServantCount,
-                                    res.ItemCount,
-                                    res.CollectionCount,
-                                    res.CommandCodeCount,
-                                    res.QuestCount,
-                                    opts.Sanitize ? ("已剔除敏感欄位：" + res.RemovedSensitiveCount + " 處（未寫出原始抓包檔）\n") : "",
-                                    mainFile,
-                                    securityNotice),
-                                "匯出完成",
-                                MessageBoxButtons.YesNo,
-                                opts.Sanitize ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
-                            if (openAsk == DialogResult.Yes)
-                            {
-                                OpenInExplorer(mainFile, outputDir);
-                            }
+                            ShowExportCompletedDialog("匯出完成", "匯出完成且所有模擬器／代理設定已自動還原！", res, mainFile, outputDir, opts.Sanitize);
                         }
                     });
                 });
@@ -941,22 +1155,7 @@ namespace FgoTwChaldeaExporter
                         {
                             if (res != null && res.Success)
                             {
-                                DialogResult openAsk = MessageBox.Show(
-                                    this,
-                                    string.Format(
-                                        "離線去敏完成！\n\n已剔除敏感欄位：{0} 處\n從者／禮裝：{1} 筆｜道具：{2} 種\n\n輸出檔案：\n{3}\n\n" +
-                                        "【安全提醒】請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！\n\n要立即開啟所在資料夾嗎？",
-                                        res.RemovedSensitiveCount,
-                                        res.ServantCount,
-                                        res.ItemCount,
-                                        res.JsonLatestFile),
-                                    "去敏完成",
-                                    MessageBoxButtons.YesNo,
-                                    MessageBoxIcon.Information);
-                                if (openAsk == DialogResult.Yes)
-                                {
-                                    OpenInExplorer(res.JsonLatestFile, outputDir);
-                                }
+                                ShowExportCompletedDialog("去敏完成", "離線去敏完成！已產出乾淨的 Chaldea JSON 檔案。", res, res.JsonLatestFile, outputDir, true);
                             }
                         });
                     });
@@ -1302,11 +1501,173 @@ namespace FgoTwChaldeaExporter
             catch { }
         }
 
+        private void ShowExportCompletedDialog(string title, string headerText, ExportResult res, string mainFile, string outputDir, bool isSanitized)
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = title;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ClientSize = new Size(680, 340);
+                dlg.Font = this.Font;
+                dlg.BackColor = Color.White;
+
+                Label lblHeader = new Label();
+                lblHeader.Text = headerText;
+                lblHeader.Location = new Point(18, 16);
+                lblHeader.Size = new Size(644, 24);
+                lblHeader.Font = new Font("Microsoft JhengHei UI", 10.5f, FontStyle.Bold);
+                lblHeader.ForeColor = Color.FromArgb(19, 115, 51);
+                dlg.Controls.Add(lblHeader);
+
+                string summaryBody = string.Format(
+                    "從者／禮裝：{0} 筆{1}　｜　道具種類：{2} 種{3}\n" +
+                    "圖鑑紀錄：{4} 筆{5}　｜　指令紋章：{6} 筆{7}　｜　關卡進度：{8} 筆{9}",
+                    res.ServantCount, ExportResult.FormatDeltaSuffix(res.ServantCount, res.PrevServantCount, res.HasPreviousSummary),
+                    res.ItemCount, ExportResult.FormatDeltaSuffix(res.ItemCount, res.PrevItemCount, res.HasPreviousSummary),
+                    res.CollectionCount, ExportResult.FormatDeltaSuffix(res.CollectionCount, res.PrevCollectionCount, res.HasPreviousSummary),
+                    res.CommandCodeCount, ExportResult.FormatDeltaSuffix(res.CommandCodeCount, res.PrevCommandCodeCount, res.HasPreviousSummary),
+                    res.QuestCount, ExportResult.FormatDeltaSuffix(res.QuestCount, res.PrevQuestCount, res.HasPreviousSummary));
+                if (isSanitized)
+                {
+                    summaryBody += "\n已剔除敏感欄位：" + res.RemovedSensitiveCount + " 處（未寫出原始抓包檔）";
+                }
+                if (res.HasPreviousSummary &&
+                    res.ServantCount == res.PrevServantCount &&
+                    res.ItemCount == res.PrevItemCount &&
+                    res.CollectionCount == res.PrevCollectionCount &&
+                    res.CommandCodeCount == res.PrevCommandCodeCount &&
+                    res.QuestCount == res.PrevQuestCount)
+                {
+                    summaryBody += "\n（各項筆數與前次匯出一致）";
+                }
+
+                Label lblSummary = new Label();
+                lblSummary.Text = summaryBody;
+                lblSummary.Location = new Point(18, 48);
+                lblSummary.Size = new Size(644, 78);
+                lblSummary.ForeColor = Color.FromArgb(33, 37, 41);
+                dlg.Controls.Add(lblSummary);
+
+                Label lblFileCap = new Label();
+                lblFileCap.Text = "主要匯出檔案：";
+                lblFileCap.Location = new Point(18, 130);
+                lblFileCap.AutoSize = true;
+                lblFileCap.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
+                dlg.Controls.Add(lblFileCap);
+
+                TextBox txtFile = new TextBox();
+                txtFile.ReadOnly = true;
+                txtFile.Location = new Point(18, 152);
+                txtFile.Size = new Size(644, 25);
+                txtFile.BackColor = Color.FromArgb(246, 248, 250);
+                txtFile.Text = mainFile ?? "";
+                dlg.Controls.Add(txtFile);
+
+                Panel pnlWarn = new Panel();
+                pnlWarn.Location = new Point(18, 188);
+                pnlWarn.Size = new Size(644, 58);
+                pnlWarn.BorderStyle = BorderStyle.FixedSingle;
+                pnlWarn.BackColor = isSanitized ? Color.FromArgb(254, 247, 224) : Color.FromArgb(252, 232, 230);
+                dlg.Controls.Add(pnlWarn);
+
+                Label lblWarn = new Label();
+                lblWarn.Dock = DockStyle.Fill;
+                lblWarn.Padding = new Padding(8, 6, 8, 6);
+                lblWarn.TextAlign = ContentAlignment.MiddleLeft;
+                lblWarn.ForeColor = isSanitized ? Color.FromArgb(140, 82, 0) : Color.FromArgb(180, 28, 28);
+                lblWarn.Text = isSanitized
+                    ? "【安全提醒】雖然已剔除帳號驗證資訊，仍請妥善保管匯出檔案、切勿任意外傳給第三方；如因外傳造成任何資料外洩或損失，後果自負！"
+                    : "【嚴正警告】完整模式檔案包含帳號登入驗證資訊（authKey / usk / userId 等），切勿任意外傳給第三方；如因外傳造成帳號遺失或任何損失，後果自負！";
+                pnlWarn.Controls.Add(lblWarn);
+
+                // Action Buttons Row (one-click last-mile UX)
+                int yBtn = 264;
+
+                Button btnOpenFolder = new Button();
+                btnOpenFolder.Text = "開啟資料夾 (反白選檔)";
+                btnOpenFolder.Location = new Point(18, yBtn);
+                btnOpenFolder.Size = new Size(172, 34);
+                btnOpenFolder.BackColor = Color.FromArgb(25, 118, 210);
+                btnOpenFolder.ForeColor = Color.White;
+                btnOpenFolder.FlatStyle = FlatStyle.Flat;
+                btnOpenFolder.FlatAppearance.BorderSize = 0;
+                btnOpenFolder.Cursor = Cursors.Hand;
+                btnOpenFolder.Click += delegate { OpenInExplorer(mainFile, outputDir); };
+                dlg.Controls.Add(btnOpenFolder);
+
+                Button btnCopyPath = new Button();
+                btnCopyPath.Text = "複製檔案路徑";
+                btnCopyPath.Location = new Point(btnOpenFolder.Right + 8, yBtn);
+                btnCopyPath.Size = new Size(116, 34);
+                btnCopyPath.Click += delegate
+                {
+                    try
+                    {
+                        if (!string.IsNullOrEmpty(mainFile))
+                        {
+                            Clipboard.SetText(mainFile);
+                            btnCopyPath.Text = "已複製路徑 ✔";
+                        }
+                    }
+                    catch { }
+                };
+                dlg.Controls.Add(btnCopyPath);
+
+                Button btnChaldeaWeb = new Button();
+                btnChaldeaWeb.Text = "開啟 Chaldea 網頁版";
+                btnChaldeaWeb.Location = new Point(btnCopyPath.Right + 8, yBtn);
+                btnChaldeaWeb.Size = new Size(156, 34);
+                btnChaldeaWeb.Click += delegate { OpenUrlInBrowser(Program.ChaldeaWebUrl); };
+                dlg.Controls.Add(btnChaldeaWeb);
+
+                Button btnChaldeaPc = new Button();
+                btnChaldeaPc.Text = "PC 版載點";
+                btnChaldeaPc.Location = new Point(btnChaldeaWeb.Right + 8, yBtn);
+                btnChaldeaPc.Size = new Size(94, 34);
+                btnChaldeaPc.Click += delegate { OpenUrlInBrowser(Program.ChaldeaPcDownloadUrl); };
+                dlg.Controls.Add(btnChaldeaPc);
+
+                Button btnClose = new Button();
+                btnClose.Text = "關閉";
+                btnClose.Location = new Point(btnChaldeaPc.Right + 8, yBtn);
+                btnClose.Size = new Size(74, 34);
+                btnClose.DialogResult = DialogResult.OK;
+                dlg.Controls.Add(btnClose);
+
+                dlg.AcceptButton = btnOpenFolder;
+                dlg.CancelButton = btnClose;
+                dlg.ShowDialog(this);
+            }
+        }
+
         private void OnRestoreClick(object sender, EventArgs e)
         {
             if (_isRunning) return;
 
+            bool hasPending = _engine.HasPendingRestoreState();
+            bool runEmergency = false;
+            if (!hasPending)
+            {
+                DialogResult ans = MessageBox.Show(
+                    this,
+                    "目前沒有未完成的暫存還原狀態 (restore_state.json)。\n\n" +
+                    "如果您的雷電模擬器目前無法上網或疑似殘留代理／暫時憑證，是否要對目前選定的模擬器（編號 " + (int)_numIndex.Value + "）執行「強制急救還原」？\n" +
+                    "（將清空該模擬器全部全域代理鍵、移除該實例的 adb reverse 規則並卸載暫時憑證；若 ADB 未開啟，將自動暫時啟用並於清理後還原原始設定）\n\n" +
+                    "※ 提醒：若同時有其他模擬器實例或抓包工具在連線，建議先暫停。",
+                    "無狀態檔強制急救還原",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2);
+                if (ans != DialogResult.Yes) return;
+                runEmergency = true;
+            }
+
             bool noRelaunch = _chkNoRelaunch.Checked;
+            string selectedLdDir = _customLdPlayerDir;
+            int instanceIndex = (int)_numIndex.Value;
             _rtbLog.Clear();
             SetRunningState(true);
             _workerDoneEvent.Reset();
@@ -1315,7 +1676,14 @@ namespace FgoTwChaldeaExporter
             {
                 try
                 {
-                    _engine.RunRestoreOnly(noRelaunch);
+                    if (runEmergency)
+                    {
+                        _engine.RunEmergencyNetworkCleanup(selectedLdDir, instanceIndex, noRelaunch);
+                    }
+                    else
+                    {
+                        _engine.RunRestoreOnly(noRelaunch);
+                    }
                 }
                 finally
                 {
@@ -1407,6 +1775,7 @@ namespace FgoTwChaldeaExporter
             _numTimeout.Enabled = !running;
             _chkAutoEnter.Enabled = !running;
             _chkNoRelaunch.Enabled = !running;
+            _chkAutoCheckUpdate.Enabled = !running;
             _btnStart.Enabled = !running;
             _btnStart.BackColor = running ? Color.FromArgb(144, 184, 224) : Color.FromArgb(25, 118, 210);
             _btnSanitizeFile.Enabled = !running;
@@ -1420,12 +1789,12 @@ namespace FgoTwChaldeaExporter
         {
             if (_engine.HasPendingRestoreState())
             {
-                _btnRestore.Text = "手動還原設定 (!)";
+                _btnRestore.Text = "修復模擬器網路 (!)";
                 _btnRestore.ForeColor = Color.FromArgb(198, 40, 40);
             }
             else
             {
-                _btnRestore.Text = "手動還原設定";
+                _btnRestore.Text = "修復模擬器網路";
                 _btnRestore.ForeColor = SystemColors.ControlText;
             }
         }
@@ -1654,6 +2023,7 @@ namespace FgoTwChaldeaExporter
                 }
                 _chkAutoEnter.Checked = s.AutoEnterGame;
                 _chkNoRelaunch.Checked = s.NoRelaunch;
+                _chkAutoCheckUpdate.Checked = s.AutoCheckUpdate;
             }
             catch { }
             finally
@@ -1677,6 +2047,7 @@ namespace FgoTwChaldeaExporter
                 s.TimeoutSeconds = (int)_numTimeout.Value;
                 s.AutoEnterGame = _chkAutoEnter.Checked;
                 s.NoRelaunch = _chkNoRelaunch.Checked;
+                s.AutoCheckUpdate = _chkAutoCheckUpdate.Checked;
                 JavaScriptSerializer jss = new JavaScriptSerializer();
                 File.WriteAllText(_settingsPath, jss.Serialize(s), new UTF8Encoding(false));
             }
