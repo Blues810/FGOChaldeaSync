@@ -477,7 +477,7 @@ namespace FgoTwChaldeaExporter
             _pnlPrompt.Controls.Add(_lblPrompt);
 
             ApplyPromptStyle(
-                "※ 目前僅支援雷電模擬器 (LDPlayer) 搭配 Reqable。請選擇上方的「遊戲伺服器」、「匯出模式」與「匯出資料夾」，按下「開始匯出」後即會自動執行。",
+                "※ 目前使用「內建輕量代理」（僅需雷電模擬器 9 / 14，免裝 Reqable、免防火牆）。選好伺服器與資料夾後按「開始匯出」即可全自動執行。",
                 PromptLevel.Info);
 
             // 4. Detailed Log GroupBox + Sanitized Diagnostic Log Buttons
@@ -1053,7 +1053,7 @@ namespace FgoTwChaldeaExporter
                 dlg.Controls.Add(btnReq);
 
                 Label lblHint = new Label();
-                lblHint.Text = "※ 本工具需要安裝雷電模擬器 (LDPlayer) 與 Reqable 才能正常運作。留空將自動偵測。";
+                lblHint.Text = "※ 預設內建代理僅需雷電模擬器 (LDPlayer 9 / 14)；Reqable 僅在切換「Reqable 備援模式」時才需要。留空將自動偵測。";
                 lblHint.Location = new Point(16, 146);
                 lblHint.AutoSize = true;
                 lblHint.ForeColor = Color.FromArgb(90, 98, 110);
@@ -1195,9 +1195,9 @@ namespace FgoTwChaldeaExporter
                 dlg.Font = this.Font;
 
                 Label lblMsg = new Label();
-                lblMsg.Text = string.Format(
-                    "電腦上未自動偵測到 {0}！\n本工具需要安裝「雷電模擬器」與「Reqable」才能進行抓包匯出。\n\n若尚未安裝，請前往官網下載安裝；若已安裝於自訂位置，請手動選擇路徑：",
-                    progName);
+                lblMsg.Text = isLdPlayer
+                    ? "電腦上未自動偵測到 雷電模擬器 (LDPlayer)！\n本工具需要安裝雷電模擬器 (LDPlayer 9 / 14) 才能進行抓包匯出（預設內建代理免安裝 Reqable）。\n\n若尚未安裝，請前往官網下載安裝；若已安裝於自訂位置，請手動選擇路徑："
+                    : "電腦上未自動偵測到 Reqable！\n目前選擇的「Reqable 備援模式」需要安裝 Reqable（若不想安裝，可改用預設的「內建輕量代理」）。\n\n若尚未安裝，請前往官網下載安裝；若已安裝於自訂位置，請手動選擇路徑：";
                 lblMsg.Location = new Point(18, 16);
                 lblMsg.Size = new Size(484, 78);
                 dlg.Controls.Add(lblMsg);

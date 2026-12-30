@@ -9,14 +9,14 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("Blues")]
 [assembly: AssemblyProduct("FGOChaldeaSync")]
 [assembly: AssemblyCopyright("Copyright © Blues")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
 
 namespace FgoTwChaldeaExporter
 {
     internal static class Program
     {
-        public const string AppVersion = "v2.0.0";
+        public const string AppVersion = "v2.0.1";
         public const string AuthorName = "Blues";
         public const string GitHubReleasesUrl = "https://github.com/Blues810/FGOChaldeaSync/releases/latest";
         public const string LdPlayerDownloadUrl = "https://tw.ldplayer.net/";

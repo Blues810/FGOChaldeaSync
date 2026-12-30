@@ -782,17 +782,7 @@ namespace FgoTwChaldeaExporter
                 }
                 EmitLog(LogLevel.Info, "模擬器全域代理已設定為 " + proxyAddr + "（原始設定: " + (string.IsNullOrEmpty(state.OriginalHttpProxy) ? "null" : state.OriginalHttpProxy) + "）");
 
-                ProcessResult netChk = RunProcess(adbExe, string.Format("-s {0} shell \"busybox wget -T 3 -qO- http://{1}/ >/dev/null 2>&1 && echo OK || echo FAIL\"", serial, proxyAddr), 8000);
-                if (netChk.StdOut != null && netChk.StdOut.IndexOf("OK", StringComparison.Ordinal) >= 0)
-                {
-                    EmitLog(LogLevel.Info, "連線測試通過：模擬器可順利連線至本機代理 (" + proxyAddr + ")。");
-                }
-                else
-                {
-                    EmitLog(LogLevel.Warn, useBuiltInProxy
-                        ? "模擬器連線至 " + proxyAddr + " 探測未回傳 OK，將繼續嘗試監聽。"
-                        : "模擬器連線至 " + proxyAddr + " 測試未回傳 OK，請確認防火牆允許 Reqable。");
-                }
+                ProbeProxyFromEmulator(adbExe, serial, proxyHost, proxyPort, useBuiltInProxy);
                 CheckCancelled();
 
                 // 7. Step 5: Detect & Launch FGO for selected server and wait for user to enter game
@@ -1166,6 +1156,98 @@ namespace FgoTwChaldeaExporter
                 SaveState(_stateFilePath, state);
             }
             return ok2;
+        }
+
+        internal static string BuildEmulatorProxyProbeShellCommand(string proxyHost, int proxyPort)
+        {
+            string url = "http://" + proxyHost + ":" + proxyPort + "/";
+            return
+                "if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -q '^wget$'; then " +
+                "busybox wget -T 3 -qO- " + url + " >/dev/null 2>&1 && echo PROBE_OK:busybox_wget || echo PROBE_FAIL:busybox_wget; " +
+                "elif command -v toybox >/dev/null 2>&1 && toybox --list 2>/dev/null | grep -q '^wget$'; then " +
+                "if command -v timeout >/dev/null 2>&1; then " +
+                "timeout 3 toybox wget -O - " + url + " >/dev/null 2>&1 && echo PROBE_OK:toybox_wget || echo PROBE_FAIL:toybox_wget; " +
+                "else " +
+                "toybox wget -O - " + url + " >/dev/null 2>&1 && echo PROBE_OK:toybox_wget || echo PROBE_FAIL:toybox_wget; " +
+                "fi; " +
+                "elif command -v curl >/dev/null 2>&1; then " +
+                "curl -sS --max-time 3 -o /dev/null " + url + " >/dev/null 2>&1 && echo PROBE_OK:curl || echo PROBE_FAIL:curl; " +
+                "elif command -v nc >/dev/null 2>&1; then " +
+                "printf 'GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 3 " + proxyHost + " " + proxyPort + " 2>/dev/null | grep -q 'HTTP/' && echo PROBE_OK:nc || echo PROBE_FAIL:nc; " +
+                "elif command -v toybox >/dev/null 2>&1 && toybox --list 2>/dev/null | grep -q '^nc$'; then " +
+                "printf 'GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' | toybox nc -w 3 " + proxyHost + " " + proxyPort + " 2>/dev/null | grep -q 'HTTP/' && echo PROBE_OK:toybox_nc || echo PROBE_FAIL:toybox_nc; " +
+                "else " +
+                "echo PROBE_NO_TOOL; " +
+                "fi";
+        }
+
+        internal static void ParseProxyProbeOutput(string stdout, out string status, out string toolDisplay)
+        {
+            status = "UNKNOWN";
+            toolDisplay = "";
+            if (string.IsNullOrEmpty(stdout)) return;
+
+            string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith("PROBE_OK:", StringComparison.Ordinal))
+                {
+                    status = "OK";
+                    toolDisplay = FormatProbeToolName(line.Substring("PROBE_OK:".Length).Trim());
+                    return;
+                }
+                if (line.Equals("PROBE_NO_TOOL", StringComparison.Ordinal))
+                {
+                    status = "NO_TOOL";
+                    toolDisplay = "";
+                    return;
+                }
+                if (line.StartsWith("PROBE_FAIL:", StringComparison.Ordinal))
+                {
+                    status = "FAIL";
+                    toolDisplay = FormatProbeToolName(line.Substring("PROBE_FAIL:".Length).Trim());
+                    return;
+                }
+            }
+        }
+
+        private static string FormatProbeToolName(string rawTool)
+        {
+            if (string.IsNullOrEmpty(rawTool)) return "unknown";
+            return rawTool.Replace('_', ' ');
+        }
+
+        private void ProbeProxyFromEmulator(string adbExe, string serial, string proxyHost, int proxyPort, bool useBuiltInProxy)
+        {
+            string proxyAddr = proxyHost + ":" + proxyPort;
+            string probeShell = BuildEmulatorProxyProbeShellCommand(proxyHost, proxyPort);
+            ProcessResult netChk = RunProcess(adbExe, string.Format("-s {0} shell \"{1}\"", serial, probeShell), 9000);
+
+            string status;
+            string toolDisplay;
+            ParseProxyProbeOutput(netChk.StdOut, out status, out toolDisplay);
+
+            if (status == "OK")
+            {
+                EmitLog(LogLevel.Info, "連線測試通過：模擬器可順利連線至本機代理 (" + proxyAddr + ") [探測工具: " + toolDisplay + "]。");
+            }
+            else if (status == "NO_TOOL")
+            {
+                EmitLog(LogLevel.Info, "模擬器未內建代理探測工具 (busybox wget / toybox wget / curl / nc)，屬環境差異，略過預檢並直接監聽（不影響正常匯出）。");
+            }
+            else if (status == "FAIL")
+            {
+                EmitLog(LogLevel.Warn, useBuiltInProxy
+                    ? "模擬器透過 " + toolDisplay + " 連線至 " + proxyAddr + " 失敗（代理通道可能未就緒），將繼續嘗試監聽。"
+                    : "模擬器透過 " + toolDisplay + " 連線至 " + proxyAddr + " 失敗，請確認防火牆允許 Reqable。");
+            }
+            else
+            {
+                EmitLog(LogLevel.Warn, useBuiltInProxy
+                    ? "模擬器連線至 " + proxyAddr + " 探測逾時或未回傳預期結果，將繼續嘗試監聽。"
+                    : "模擬器連線至 " + proxyAddr + " 測試逾時或未回傳預期結果，請確認防火牆允許 Reqable。");
+            }
         }
 
         private void EnsureReqableRunningAndListening(string reqableExe, string captureDir, string captureConfigPath, int proxyPort, RestoreState state)

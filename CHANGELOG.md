@@ -5,6 +5,17 @@
 
 ---
 
+## [v2.0.1] - 2026-12-30
+
+- **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v2.0.1
+
+### 改進與修正（雷電 14 探測鏈與介面／文件文字對齊）
+- **多工具模擬器代理探測鏈與精確日誌分級**：代理連通性預檢改為依序嘗試 `busybox wget` → `toybox wget` → `curl` → `nc` → `toybox nc`，並明確區分「模擬器未內建探測工具（`Info`，屬環境差異）」與「代理通道實際連線失敗（`Warn`）」，解決雷電 14（Android 14 無 `busybox`）誤印探測警告並大幅提升排錯紀錄辨識度。
+- **介面殘留舊字清理**：更新「程式路徑設定」提示、「未偵測到程式」對話框與初始提示文字，全面對齊 `v2.0` 預設內建輕量代理免裝 Reqable 的流程。
+- **說明文件與免責聲明同步**：更新 `README.md` 操作步驟、FAQ 與免責聲明（補充純記憶體暫時 CA、`adb reverse`、去敏排錯紀錄外傳提醒與 Reqable 備援模式憑證效期說明）。
+
+---
+
 ## [v2.0.0] - 2026-12-30
 
 - **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v2.0.0
