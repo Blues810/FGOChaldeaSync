@@ -5,6 +5,18 @@
 
 ---
 
+## [v1.0.4] - 2026-12-30
+
+- **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.4
+
+### 重大相容性支援與修復（完整支援雷電模擬器 14 / Android 14）
+- **支援 Android 14 Conscrypt APEX 系統憑證掛載與還原**：偵測到 `/apex/com.android.conscrypt/cacerts` 時，自動執行 `mount --bind` 並透過 `nsenter` 注入 `zygote`、`zygote64` 與執行中 App 的 mount namespace（解決雷電 14 / Android 14 下 Chrome 報 `NET::ERR_CERT_AUTHORITY_INVALID`、FGO 報「伺服器連線中斷」的問題），結束還原時一併卸載；同時完全相容雷電 9（Android 9）。
+- **修復 FGO 在雷電 14 無法自動啟動**：改用雷電原生 `ldconsole runapp` 優先啟動 FGO，並備援 `cmd package resolve-activity` + `am start` 與 `monkey`。
+- **補齊 `LDPlayer14`／`LDPlayer12` 自動偵測**：於登錄檔與全硬碟路徑掃描加入雷電 14／12 預設路徑。
+- **暫存憑證改寫 `%TEMP%` 並用完即刪**：從 Windows 憑證存放區或本機代理自動匯出的憑證一律寫至 `%TEMP%`，不寫入 Reqable 自己的 `certificate` 資料夾，避免被執行中的 Reqable 自動移除。
+
+---
+
 ## [v1.0.3] - 2026-12-30
 
 - **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.3

@@ -1,4 +1,4 @@
-# FGOChaldeaSync (`v1.0.3`)
+# FGOChaldeaSync (`v1.0.4`)
 
 **FGO → Chaldea 資料自動匯出工具**
 
@@ -42,7 +42,7 @@
 
 ### 第一步：安裝前置軟體（只需做一次）
 
-1. **安裝雷電模擬器 (LDPlayer 9)**
+1. **安裝雷電模擬器 (LDPlayer 9 / LDPlayer 14)**
    - 前往官網下載安裝：https://tw.ldplayer.net/
    - 開啟雷電模擬器，在裡面安裝 **FGO**（繁中服 Google Play 版或官網 MyCard APK 版皆可）並**先登入好你的遊戲帳號**。
 2. **安裝 Reqable（抓包工具）**
@@ -101,11 +101,11 @@
 
 ---
 
-## 官方下載與安全驗證 (`v1.0.3`)
+## 官方下載與安全驗證 (`v1.0.4`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync.exe` SHA-256**：`471E7A0EE9CB3D91390467CFE7E809C139DFF210BF6F929031D9E10E375C9906`
+- **`FGOChaldeaSync.exe` SHA-256**：`0C190B0AB4EE12847D7CA64118C87409B13F63C5A105F44A3C118FE4FA3C84D7`
 - **壓縮檔（`.zip`）SHA-256 與 VirusTotal 掃描報告**：請見對應版本 [GitHub Releases](https://github.com/Blues810/FGOChaldeaSync/releases/latest) 頁面說明與隨附的 `SHA256SUMS.txt`。
 
 驗證指令（PowerShell）：

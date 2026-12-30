@@ -352,6 +352,7 @@ namespace FgoTwChaldeaExporter
 
             ExportResult result = new ExportResult();
             result.Sanitized = opts.Sanitize;
+            string tempExportedCertPath = null;
 
             try
             {
@@ -405,7 +406,7 @@ namespace FgoTwChaldeaExporter
                 string proxyHost = ResolveProxyHost(opts.ProxyHost, reqableDataDir);
 
                 string certSource = null;
-                string resolvedCertPath = TryResolveLocalReqableCert(reqableDataDir, reqableCertPath, out certSource);
+                string resolvedCertPath = TryResolveLocalReqableCert(reqableDataDir, reqableCertPath, out certSource, out tempExportedCertPath);
                 string certFileName = null;
                 if (!string.IsNullOrEmpty(resolvedCertPath))
                 {
@@ -535,28 +536,33 @@ namespace FgoTwChaldeaExporter
                     reqableStarted = true;
                     CheckCancelled();
 
-                    string downloadedPath = TryDownloadReqableCertFromProxy(proxyPort, reqableCertPath);
+                    string downloadedPath = TryDownloadReqableCertFromProxy(proxyPort, null);
                     if (string.IsNullOrEmpty(downloadedPath))
                     {
                         // Retry Windows cert store once in case starting Reqable just installed/updated it
-                        downloadedPath = ExportReqableCertFromWindowsStore(reqableCertPath);
+                        downloadedPath = ExportReqableCertFromWindowsStore(null);
                     }
                     if (string.IsNullOrEmpty(downloadedPath))
                     {
                         throw new Exception(
                             "找不到 Reqable CA 憑證，且無法從 Windows 憑證存放區或本機代理自動取得。" +
-                            "請先開啟 Reqable → 點上方「證書」→「安裝證書」或「導出證書 (.crt)」改名為 reqable-root.crt 放進 " +
-                            Path.GetDirectoryName(reqableCertPath) + " 後重試。");
+                            "請先開啟 Reqable → 點上方「證書」→「安裝證書」完成 Windows 憑證安裝後再重試。");
                     }
+                    tempExportedCertPath = downloadedPath;
                     reqableCertPath = downloadedPath;
                     certFileName = ComputeAndroidCertHashOld(reqableCertPath) + ".0";
-                    EmitLog(LogLevel.Info, "已透過 Reqable 自動取得 CA 憑證: " + reqableCertPath + " (" + certFileName + ")");
+                    EmitLog(LogLevel.Info, "已透過 Reqable 自動取得 CA 憑證並暫存於 %TEMP% (" + certFileName + ")");
                 }
 
                 // 4. Step 2: Install Reqable CA certificate
                 EmitStage(32, "[步驟 2/6] 安裝 Reqable 系統 CA 憑證", "正在自動安裝 Reqable 系統憑證至模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
                 EmitLog(LogLevel.Step, "[2/6] 檢查並自動安裝 Reqable 系統 CA 憑證...");
                 bool certInstalled = EnsureReqableCertInstalled(adbExe, serial, reqableCertPath, certFileName, ldConsole, configPath, state);
+                if (!string.IsNullOrEmpty(tempExportedCertPath))
+                {
+                    try { if (File.Exists(tempExportedCertPath)) File.Delete(tempExportedCertPath); } catch { }
+                    tempExportedCertPath = null;
+                }
                 if (!certInstalled)
                 {
                     throw new Exception("無法在模擬器中安裝 Reqable CA 系統憑證。");
@@ -636,9 +642,7 @@ namespace FgoTwChaldeaExporter
                     }
                 }
 
-                RunProcess(adbExe, string.Format("-s {0} shell am force-stop {1}", serial, fgoPkg), 10000);
-                SleepCancellable(800);
-                RunProcess(adbExe, string.Format("-s {0} shell monkey -p {1} -c android.intent.category.LAUNCHER 1", serial, fgoPkg), 10000);
+                LaunchFgoApp(ldConsole, opts.InstanceIndex, adbExe, serial, fgoPkg);
 
                 EmitStage(
                     72,
@@ -742,6 +746,11 @@ namespace FgoTwChaldeaExporter
             }
             finally
             {
+                if (!string.IsNullOrEmpty(tempExportedCertPath))
+                {
+                    try { if (File.Exists(tempExportedCertPath)) File.Delete(tempExportedCertPath); } catch { }
+                    tempExportedCertPath = null;
+                }
                 EmitStage(93, "自動還原環境設定中", "正在自動清除代理、移除系統憑證並還原雷電模擬器原始設定，請勿強制關閉...", PromptLevel.Working);
                 SafeRestoreAll(opts.NoRelaunch);
 
@@ -778,9 +787,14 @@ namespace FgoTwChaldeaExporter
             string configPath,
             RestoreState state)
         {
-            string checkCmd = string.Format("-s {0} shell ls /system/etc/security/cacerts/{1}", serial, certFileName);
+            string checkCmd = string.Format(
+                "-s {0} shell \"if [ -d /apex/com.android.conscrypt/cacerts ]; then if [ -e /apex/com.android.conscrypt/cacerts/{1} ]; then echo PRESENT_APEX; fi; else if [ -e /system/etc/security/cacerts/{1} ]; then echo PRESENT_SYS; fi; fi\"",
+                serial, certFileName);
             ProcessResult chk = RunProcess(adbExe, checkCmd, 10000);
-            if (chk.ExitCode == 0 && chk.StdOut != null && chk.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0)
+            string chkOut = chk.StdOut ?? "";
+            if (chk.ExitCode == 0 &&
+                (chkOut.IndexOf("PRESENT_APEX", StringComparison.Ordinal) >= 0 ||
+                 chkOut.IndexOf("PRESENT_SYS", StringComparison.Ordinal) >= 0))
             {
                 EmitLog(LogLevel.Info, "模擬器系統憑證區已存在 " + certFileName + "，略過安裝。");
                 return true;
@@ -794,13 +808,15 @@ namespace FgoTwChaldeaExporter
                 return false;
             }
 
-            // Method A: tmpfs overlay mount
+            // Method A: tmpfs overlay mount (with full Android 14+ Conscrypt APEX & zygote/app mount-namespace injection)
             string script =
                 "set -e\n" +
                 "mkdir -p /data/local/tmp/reqable-ca-copy\n" +
                 "chmod 700 /data/local/tmp/reqable-ca-copy\n" +
                 "rm -rf /data/local/tmp/reqable-ca-copy/*\n" +
+                "IS_APEX=0\n" +
                 "if [ -d \"/apex/com.android.conscrypt/cacerts\" ]; then\n" +
+                "  IS_APEX=1\n" +
                 "  cp /apex/com.android.conscrypt/cacerts/* /data/local/tmp/reqable-ca-copy/\n" +
                 "else\n" +
                 "  cp /system/etc/security/cacerts/* /data/local/tmp/reqable-ca-copy/\n" +
@@ -812,6 +828,27 @@ namespace FgoTwChaldeaExporter
                 "chmod 644 /system/etc/security/cacerts/*\n" +
                 "chcon u:object_r:system_file:s0 /system/etc/security/cacerts/ 2>/dev/null || true\n" +
                 "chcon u:object_r:system_file:s0 /system/etc/security/cacerts/* 2>/dev/null || true\n" +
+                "if [ \"$IS_APEX\" = \"1\" ]; then\n" +
+                "  mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts\n" +
+                "  ZYGOTE_PID=$(pidof zygote 2>/dev/null || true)\n" +
+                "  ZYGOTE64_PID=$(pidof zygote64 2>/dev/null || true)\n" +
+                "  Z_PIDS=\"$ZYGOTE_PID $ZYGOTE64_PID\"\n" +
+                "  for Z_PID in $Z_PIDS; do\n" +
+                "    if [ -n \"$Z_PID\" ]; then\n" +
+                "      nsenter --mount=/proc/$Z_PID/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || \\\n" +
+                "      nsenter -m/proc/$Z_PID/ns/mnt -- mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true\n" +
+                "    fi\n" +
+                "  done\n" +
+                "  for Z_PID in $Z_PIDS; do\n" +
+                "    if [ -n \"$Z_PID\" ]; then\n" +
+                "      APP_PIDS=$(ps -o PID -P \"$Z_PID\" 2>/dev/null | grep -v PID || true)\n" +
+                "      for PID in $APP_PIDS; do\n" +
+                "        nsenter --mount=/proc/$PID/ns/mnt -- /bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || \\\n" +
+                "        nsenter -m/proc/$PID/ns/mnt -- mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts 2>/dev/null || true\n" +
+                "      done\n" +
+                "    fi\n" +
+                "  done\n" +
+                "fi\n" +
                 "rm -rf /data/local/tmp/reqable-ca-copy\n" +
                 "rm -f " + remoteTmpCert + "\n";
 
@@ -820,15 +857,20 @@ namespace FgoTwChaldeaExporter
             try
             {
                 RunProcess(adbExe, string.Format("-s {0} push \"{1}\" /data/local/tmp/fgo_reqable_cert_install.sh", serial, localTmpSh), 10000);
-                ProcessResult shRes = RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'sh /data/local/tmp/fgo_reqable_cert_install.sh'; rm -f /data/local/tmp/fgo_reqable_cert_install.sh\"", serial), 15000);
+                ProcessResult shRes = RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'sh /data/local/tmp/fgo_reqable_cert_install.sh'; rm -f /data/local/tmp/fgo_reqable_cert_install.sh\"", serial), 25000);
 
                 ProcessResult verify = RunProcess(adbExe, checkCmd, 10000);
-                if (verify.ExitCode == 0 && verify.StdOut != null && verify.StdOut.IndexOf(certFileName, StringComparison.OrdinalIgnoreCase) >= 0)
+                string verOut = verify.StdOut ?? "";
+                bool apexOk = verify.ExitCode == 0 && verOut.IndexOf("PRESENT_APEX", StringComparison.Ordinal) >= 0;
+                bool sysOk = verify.ExitCode == 0 && verOut.IndexOf("PRESENT_SYS", StringComparison.Ordinal) >= 0;
+                if (apexOk || sysOk)
                 {
                     state.InstalledTempCert = true;
                     state.InstalledCertFileName = certFileName;
                     SaveState(_stateFilePath, state);
-                    EmitLog(LogLevel.Info, "已透過記憶體掛載 (tmpfs) 安裝系統 CA 憑證，無須修改系統碟映像檔。");
+                    EmitLog(LogLevel.Info, apexOk
+                        ? "已透過記憶體掛載 (tmpfs + Android 14 APEX namespace) 安裝系統 CA 憑證，無須修改系統碟映像檔。"
+                        : "已透過記憶體掛載 (tmpfs) 安裝系統 CA 憑證，無須修改系統碟映像檔。");
                     return true;
                 }
 
@@ -1801,7 +1843,12 @@ namespace FgoTwChaldeaExporter
                 {
                     try
                     {
-                        RunProcess(adbExe, string.Format("-s {0} shell \"su -c 'umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"", activeSerial), 10000);
+                        RunProcess(
+                            adbExe,
+                            string.Format(
+                                "-s {0} shell \"su -c 'if [ -d /apex/com.android.conscrypt/cacerts ]; then for Z in $(pidof zygote 2>/dev/null) $(pidof zygote64 2>/dev/null); do nsenter --mount=/proc/$Z/ns/mnt -- umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; done; umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; fi; umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"",
+                                activeSerial),
+                            12000);
                         EmitLog(LogLevel.Info, "已卸載 Reqable 暫時系統憑證掛載 (tmpfs)。");
                     }
                     catch { }
@@ -1977,6 +2024,73 @@ namespace FgoTwChaldeaExporter
             return false;
         }
 
+        private void LaunchFgoApp(string ldConsole, int instanceIndex, string adbExe, string serial, string fgoPkg)
+        {
+            RunProcess(adbExe, string.Format("-s {0} shell am force-stop {1}", serial, fgoPkg), 10000);
+            SleepCancellable(800);
+
+            // Method 1: LDPlayer native ldconsole runapp (works reliably across LDPlayer 9 & LDPlayer 14 / Android 14)
+            if (!string.IsNullOrEmpty(ldConsole) && File.Exists(ldConsole))
+            {
+                RunProcess(ldConsole, string.Format("runapp --index {0} --packagename {1}", instanceIndex, fgoPkg), 10000);
+                SleepCancellable(2200);
+                if (IsAppInForeground(adbExe, serial, fgoPkg))
+                {
+                    EmitLog(LogLevel.Info, "已透過雷電原生指令啟動 FGO (" + fgoPkg + ")。");
+                    return;
+                }
+            }
+
+            // Method 2: Resolve launcher Activity and launch via am start
+            try
+            {
+                ProcessResult resAct = RunProcess(
+                    adbExe,
+                    string.Format("-s {0} shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {1}", serial, fgoPkg),
+                    8000);
+                string actOut = resAct.StdOut ?? "";
+                string[] lines = actOut.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                string component = null;
+                for (int i = lines.Length - 1; i >= 0; i--)
+                {
+                    string ln = lines[i].Trim();
+                    if (ln.IndexOf(fgoPkg + "/", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        component = ln;
+                        break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(component))
+                {
+                    RunProcess(adbExe, string.Format("-s {0} shell am start -W -n {1}", serial, component), 12000);
+                    SleepCancellable(1500);
+                    if (IsAppInForeground(adbExe, serial, fgoPkg))
+                    {
+                        EmitLog(LogLevel.Info, "已透過 am start 啟動 FGO (" + component + ")。");
+                        return;
+                    }
+                }
+            }
+            catch { }
+
+            // Method 3: Legacy monkey fallback
+            RunProcess(adbExe, string.Format("-s {0} shell monkey -p {1} -c android.intent.category.LAUNCHER 1", serial, fgoPkg), 10000);
+        }
+
+        private static bool IsAppInForeground(string adbExe, string serial, string pkg)
+        {
+            try
+            {
+                ProcessResult res = RunProcess(adbExe, string.Format("-s {0} shell \"dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'\"", serial), 5000);
+                string txt = res.StdOut ?? "";
+                return txt.IndexOf(pkg, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static string TryResolveOnlineSerialForRestore(string adbExe, int index, string preferredSerial, int maxWaitSec)
         {
             string expectedEmu = "emulator-" + (5554 + index * 2);
@@ -2148,12 +2262,19 @@ namespace FgoTwChaldeaExporter
             {
                 "LDPlayer\\LDPlayer9",
                 "LDPlayer9",
+                "LDPlayer\\LDPlayer14",
+                "LDPlayer14",
+                "LDPlayer\\LDPlayer12",
+                "LDPlayer12",
                 "LDPlayer\\LDPlayer4.0",
                 "LDPlayer\\LDPlayer4",
                 "leidian\\LDPlayer9",
+                "leidian\\LDPlayer14",
                 "ChangZhi\\dnplayer2",
                 "Program Files\\LDPlayer\\LDPlayer9",
-                "Program Files\\LDPlayer9"
+                "Program Files\\LDPlayer9",
+                "Program Files\\LDPlayer\\LDPlayer14",
+                "Program Files\\LDPlayer14"
             };
             try
             {
@@ -2183,9 +2304,12 @@ namespace FgoTwChaldeaExporter
             string[] directKeys = new string[]
             {
                 @"Software\leidian\LDPlayer9",
+                @"Software\leidian\LDPlayer14",
+                @"Software\leidian\LDPlayer12",
                 @"Software\leidian\LDPlayer",
                 @"Software\ChangZhi\dnplayer",
-                @"Software\XuanZhi\LDPlayer9"
+                @"Software\XuanZhi\LDPlayer9",
+                @"Software\XuanZhi\LDPlayer14"
             };
             for (int r = 0; r < directRoots.Length; r++)
             {
@@ -2425,9 +2549,10 @@ namespace FgoTwChaldeaExporter
             return defaultPort;
         }
 
-        private static string TryResolveLocalReqableCert(string reqableDataDir, string defaultCertPath, out string sourceLabel)
+        private static string TryResolveLocalReqableCert(string reqableDataDir, string defaultCertPath, out string sourceLabel, out string tempFileCreated)
         {
             sourceLabel = null;
+            tempFileCreated = null;
 
             // Tier 1a: Standard reqable-root.crt file
             if (IsValidX509CertFile(defaultCertPath))
@@ -2436,7 +2561,7 @@ namespace FgoTwChaldeaExporter
                 return defaultCertPath;
             }
 
-            // Tier 1b: Any *.crt / *.pem in %APPDATA%\Reqable\certificate whose Subject mentions Reqable
+            // Tier 1b: Any *.crt / *.pem / *.cer in %APPDATA%\Reqable\certificate (e.g. reqable-ca.crt in newer Reqable)
             try
             {
                 string certDir = Path.Combine(reqableDataDir, "certificate");
@@ -2464,11 +2589,12 @@ namespace FgoTwChaldeaExporter
             }
             catch { }
 
-            // Tier 2: Read-only lookup from Windows Root Certificate Store (no admin rights required)
-            string exportedPath = ExportReqableCertFromWindowsStore(defaultCertPath);
+            // Tier 2: Read-only lookup from Windows Root Certificate Store (writes strictly to %TEMP%, never touches Reqable's folder)
+            string exportedPath = ExportReqableCertFromWindowsStore(null);
             if (!string.IsNullOrEmpty(exportedPath))
             {
-                sourceLabel = "Windows 根憑證存放區自動匯出";
+                sourceLabel = "Windows 根憑證存放區自動匯出 (%TEMP%)";
+                tempFileCreated = exportedPath;
                 return exportedPath;
             }
 
