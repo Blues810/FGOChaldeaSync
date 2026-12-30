@@ -5,6 +5,27 @@
 
 ---
 
+## [v2.0.0] - 2026-12-30
+
+- **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v2.0.0
+
+### 重大更新（內建輕量抓包代理、預設免裝 Reqable）
+- **雙抓包引擎模式**：
+  - **預設「內建輕量代理（推薦）」**：免安裝 Reqable、透過動態空埠 + `adb reverse` 與模擬器連線，**不觸發 Windows 防火牆、不受電腦 VPN／多網卡影響、完全不動 Windows 系統代理與 Windows 憑證**。
+  - **保留「Reqable 備援模式」**：過渡期間保留既有 Reqable 流程作為安全退路。
+- **純記憶體暫時 Root CA 與執行緒安全葉憑證快取**：
+  - 每次匯出即時在記憶體產生專用 RSA-2048 Root CA（私鑰純 RAM 不落碟、結束即銷毀），效期設為 `NotBefore = UtcNow - 2 天`、`NotAfter = UtcNow + 7 天`（同時防時鐘偏差與保持短效乾淨）；同網域葉憑證採併發加鎖快取，上游維持嚴格官方憑證驗證與 TLS 1.2+。
+- **最小權限解密與完整 HTTP/1.1 串流引擎**：
+  - 僅對目標 FGO 五服網域解密，其餘流量純 TCP 直通；完整支援 `Content-Length`、`Transfer-Encoding: chunked`、`Keep-Alive`、`gzip`/`deflate`，僅對含 `key=toplogin` 的回應啟用 32 MB 上限旁路擷取。
+  - 支援外部可選 `proxy_domains.txt` 自行追加網域（附格式驗證與安全退回內建清單）。
+- **雷電模擬器多版本自動偵測＋可選切換**：同時裝有雷電 9 與雷電 14 時，可自動偵測執行中版本或由下拉選單直接切換。
+- **去敏排錯紀錄與崩潰自動偵測還原**：
+  - 啟動自動印出環境健檢標頭（OS、UTC 時差、Android 版本／API、APEX 狀態、ADB 版本）與代理連線統計；GUI 新增「複製去敏紀錄」與「匯出排錯檔...」，並於 `logs/` 自動保留最近 5 份去敏紀錄。
+  - 開啟程式若偵測到異常中斷殘留的 `restore_state.json`，主動提示立即還原代理與 `adb reverse`。
+  - 修正高 DPI（125%）下按鈕與標籤微切字問題。
+
+---
+
 ## [v1.0.4] - 2026-12-30
 
 - **Release 頁面**：https://github.com/Blues810/FGOChaldeaSync/releases/tag/v1.0.4

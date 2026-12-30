@@ -5,18 +5,18 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("FGOChaldeaSync")]
-[assembly: AssemblyDescription("使用雷電模擬器與 Reqable 自動擷取、去敏並匯出 Chaldea 格式 FGO 帳號資料")]
+[assembly: AssemblyDescription("透過雷電模擬器與內建輕量抓包代理（含 Reqable 備援）自動擷取、去敏並匯出 Chaldea 格式 FGO 帳號資料")]
 [assembly: AssemblyCompany("Blues")]
 [assembly: AssemblyProduct("FGOChaldeaSync")]
 [assembly: AssemblyCopyright("Copyright © Blues")]
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace FgoTwChaldeaExporter
 {
     internal static class Program
     {
-        public const string AppVersion = "v1.0.4";
+        public const string AppVersion = "v2.0.0";
         public const string AuthorName = "Blues";
         public const string GitHubReleasesUrl = "https://github.com/Blues810/FGOChaldeaSync/releases/latest";
         public const string LdPlayerDownloadUrl = "https://tw.ldplayer.net/";
@@ -35,6 +35,8 @@ namespace FgoTwChaldeaExporter
                 bool autoRun = false;
                 bool noRelaunch = false;
                 bool sanitize = true;
+                bool useReqable = false;
+                string ldDirArg = null;
                 string sanitizeFile = null;
                 string logFile = null;
                 string outputDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "exports");
@@ -47,6 +49,9 @@ namespace FgoTwChaldeaExporter
                     else if (a == "--no-relaunch") { noRelaunch = true; }
                     else if (a == "--raw") { sanitize = false; }
                     else if (a == "--sanitize") { sanitize = true; }
+                    else if (a == "--reqable") { useReqable = true; }
+                    else if (a == "--builtin") { useReqable = false; }
+                    else if (a == "--ld-dir" && i + 1 < args.Length) { ldDirArg = args[++i]; }
                     else if (a == "--sanitize-file" && i + 1 < args.Length) { sanitizeFile = args[++i]; }
                     else if (a == "--output" && i + 1 < args.Length) { outputDir = args[++i]; }
                     else if (a == "--log-file" && i + 1 < args.Length) { logFile = args[++i]; }
@@ -78,6 +83,8 @@ namespace FgoTwChaldeaExporter
                     }
                     ExporterOptions opts = new ExporterOptions();
                     opts.Server = FgoServer.TW;
+                    opts.CaptureMode = useReqable ? CaptureEngineMode.ReqableLegacy : CaptureEngineMode.BuiltInProxy;
+                    opts.LdPlayerDir = ldDirArg;
                     opts.Sanitize = sanitize;
                     opts.AutoEnterGame = true;
                     opts.OutputDir = outputDir;

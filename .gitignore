@@ -5,8 +5,10 @@
 gui_settings.json
 restore_state.json
 
-# Exported personal FGO account data
+# Exported personal FGO account data & local diagnostic logs
 exports/
+logs/
+*.log
 *.txt
 *.json
 

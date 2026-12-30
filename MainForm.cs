@@ -13,6 +13,7 @@ namespace FgoTwChaldeaExporter
     internal class GuiSettings
     {
         public int ServerIndex { get; set; }
+        public int CaptureModeIndex { get; set; }
         public int ModeIndex { get; set; }
         public string OutputDir { get; set; }
         public string CustomLdPlayerDir { get; set; }
@@ -24,6 +25,7 @@ namespace FgoTwChaldeaExporter
 
         public GuiSettings()
         {
+            CaptureModeIndex = 0;
             AutoEnterGame = true;
             TimeoutSeconds = 300;
         }
@@ -46,10 +48,15 @@ namespace FgoTwChaldeaExporter
         private readonly ExporterEngine _engine;
 
         private ToolTip _toolTip;
+        private Label _lblReqNote;
         private LinkLabel _lnkLdStatus;
         private LinkLabel _lnkReqStatus;
         private ComboBox _cboServer;
+        private ComboBox _cboCaptureMode;
         private ComboBox _cboMode;
+        private ComboBox _cboLdVersion;
+        private readonly System.Collections.Generic.List<string> _ldVersionPaths = new System.Collections.Generic.List<string>();
+        private bool _suppressEvents = false;
         private TextBox _txtOutputDir;
         private Button _btnBrowse;
         private Button _btnResetDir;
@@ -64,6 +71,8 @@ namespace FgoTwChaldeaExporter
         private Button _btnSanitizeFile;
         private Button _btnPathSettings;
         private Button _btnRestore;
+        private Button _btnCopyLog;
+        private Button _btnExportLog;
 
         private string _customLdPlayerDir = null;
         private string _customReqableExe = null;
@@ -91,18 +100,37 @@ namespace FgoTwChaldeaExporter
 
             InitializeUi();
             LoadGuiSettings();
+            PopulateLdPlayerVersionsDropdown();
             RefreshRestoreButtonBadge();
             RefreshEnvironmentStatus(true);
             UpdateIdlePromptForSelectedMode();
             AppendLogUi(LogLevel.Info, "工具已就緒 (" + Program.AppVersion + ")。目前匯出資料夾: " + GetEffectiveOutputDir());
+            this.Shown += OnFormShown;
+        }
+
+        private void OnFormShown(object sender, EventArgs e)
+        {
+            if (!_isRunning && _engine.HasPendingRestoreState())
+            {
+                DialogResult ans = MessageBox.Show(
+                    this,
+                    "偵測到上次執行異常中斷所留下的 restore_state.json（可能殘留模擬器代理、adb reverse 或系統設定）。\n\n是否要立即自動還原模擬器與代理設定？",
+                    "偵測到未還原設定",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (ans == DialogResult.Yes)
+                {
+                    OnRestoreClick(this, EventArgs.Empty);
+                }
+            }
         }
 
         private void InitializeUi()
         {
             this.Text = "FGOChaldeaSync " + Program.AppVersion + " — FGO → Chaldea 資料自動匯出工具";
             this.StartPosition = FormStartPosition.CenterScreen;
-            this.ClientSize = new Size(820, 770);
-            this.MinimumSize = new Size(740, 660);
+            this.ClientSize = new Size(870, 840);
+            this.MinimumSize = new Size(790, 720);
             this.Font = new Font("Microsoft JhengHei UI", 9.5f, FontStyle.Regular);
             this.BackColor = Color.FromArgb(246, 248, 250);
             this.FormClosing += OnFormClosing;
@@ -119,8 +147,8 @@ namespace FgoTwChaldeaExporter
 
             int pad = 14;
             int contentW = this.ClientSize.Width - pad * 2;
-            int labelW = 108;
-            int fieldX = 124;
+            int labelW = 114;
+            int fieldX = 130;
 
             // 0. Prerequisite & Live Environment Detection Bar
             FlowLayoutPanel pnlEnv = new FlowLayoutPanel();
@@ -134,13 +162,13 @@ namespace FgoTwChaldeaExporter
             pnlEnv.Padding = new Padding(8, 7, 8, 4);
             this.Controls.Add(pnlEnv);
 
-            Label lblReqNote = new Label();
-            lblReqNote.Text = "環境需求（僅支援雷電模擬器 + Reqable）：";
-            lblReqNote.AutoSize = true;
-            lblReqNote.Margin = new Padding(0, 1, 14, 0);
-            lblReqNote.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
-            lblReqNote.ForeColor = Color.FromArgb(55, 65, 81);
-            pnlEnv.Controls.Add(lblReqNote);
+            _lblReqNote = new Label();
+            _lblReqNote.Text = "環境需求（僅支援雷電模擬器；內建代理免裝 Reqable）：";
+            _lblReqNote.AutoSize = true;
+            _lblReqNote.Margin = new Padding(0, 1, 14, 0);
+            _lblReqNote.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
+            _lblReqNote.ForeColor = Color.FromArgb(55, 65, 81);
+            pnlEnv.Controls.Add(_lblReqNote);
 
             _lnkLdStatus = new LinkLabel();
             _lnkLdStatus.AutoSize = true;
@@ -156,7 +184,7 @@ namespace FgoTwChaldeaExporter
             _lnkReqStatus.Margin = new Padding(0, 1, 0, 0);
             _lnkReqStatus.Font = new Font("Microsoft JhengHei UI", 9f, FontStyle.Bold);
             _lnkReqStatus.LinkBehavior = LinkBehavior.HoverUnderline;
-            _lnkReqStatus.Text = "Reqable：偵測中...";
+            _lnkReqStatus.Text = "抓包引擎：內建輕量代理";
             _lnkReqStatus.LinkClicked += delegate { OnEnvironmentItemClick(false); };
             pnlEnv.Controls.Add(_lnkReqStatus);
 
@@ -164,7 +192,7 @@ namespace FgoTwChaldeaExporter
             GroupBox grpSettings = new GroupBox();
             grpSettings.Text = "匯出設定";
             grpSettings.Location = new Point(pad, pnlEnv.Bottom + 8);
-            grpSettings.Size = new Size(contentW, 202);
+            grpSettings.Size = new Size(contentW, 272);
             grpSettings.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             grpSettings.BackColor = Color.White;
             this.Controls.Add(grpSettings);
@@ -188,20 +216,39 @@ namespace FgoTwChaldeaExporter
             _cboServer.Items.Add("美服 (NA) — com.aniplex.fategrandorder.en");
             _cboServer.Items.Add("韓服 (KR) — com.netmarble.fgok");
             _cboServer.SelectedIndex = 0;
-            _cboServer.SelectedIndexChanged += delegate { SaveGuiSettings(); };
+            _cboServer.SelectedIndexChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_cboServer);
 
-            // Row 2: Mode dropdown
+            // Row 2: Capture engine mode dropdown
+            Label lblCaptureMode = new Label();
+            lblCaptureMode.Text = "抓包引擎：";
+            lblCaptureMode.Location = new Point(14, 63);
+            lblCaptureMode.Size = new Size(labelW, 24);
+            lblCaptureMode.TextAlign = ContentAlignment.MiddleLeft;
+            grpSettings.Controls.Add(lblCaptureMode);
+
+            _cboCaptureMode = new ComboBox();
+            _cboCaptureMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cboCaptureMode.Location = new Point(fieldX, 61);
+            _cboCaptureMode.Size = new Size(contentW - fieldX - 16, 26);
+            _cboCaptureMode.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _cboCaptureMode.Items.Add("內建輕量代理（推薦）— 免裝 Reqable、走 adb reverse 免防火牆、私鑰純記憶體");
+            _cboCaptureMode.Items.Add("Reqable 備援模式 — 透過本機 Reqable 抓包（需另安裝 Reqable）");
+            _cboCaptureMode.SelectedIndex = 0;
+            _cboCaptureMode.SelectedIndexChanged += OnCaptureModeSelectedIndexChanged;
+            grpSettings.Controls.Add(_cboCaptureMode);
+
+            // Row 3: Export mode dropdown
             Label lblMode = new Label();
             lblMode.Text = "匯出模式：";
-            lblMode.Location = new Point(14, 63);
+            lblMode.Location = new Point(14, 98);
             lblMode.Size = new Size(labelW, 24);
             lblMode.TextAlign = ContentAlignment.MiddleLeft;
             grpSettings.Controls.Add(lblMode);
 
             _cboMode = new ComboBox();
             _cboMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cboMode.Location = new Point(fieldX, 61);
+            _cboMode.Location = new Point(fieldX, 96);
             _cboMode.Size = new Size(contentW - fieldX - 16, 26);
             _cboMode.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _cboMode.Items.Add("去敏模式（推薦）— 剔除帳號識別／憑證資訊，僅輸出乾淨 JSON");
@@ -210,21 +257,37 @@ namespace FgoTwChaldeaExporter
             _cboMode.SelectedIndexChanged += OnModeSelectedIndexChanged;
             grpSettings.Controls.Add(_cboMode);
 
-            // Row 3: Export folder
+            // Row 4: LDPlayer version dropdown (auto-detect + selectable switch)
+            Label lblLdVer = new Label();
+            lblLdVer.Text = "雷電版本：";
+            lblLdVer.Location = new Point(14, 133);
+            lblLdVer.Size = new Size(labelW, 24);
+            lblLdVer.TextAlign = ContentAlignment.MiddleLeft;
+            grpSettings.Controls.Add(lblLdVer);
+
+            _cboLdVersion = new ComboBox();
+            _cboLdVersion.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cboLdVersion.Location = new Point(fieldX, 131);
+            _cboLdVersion.Size = new Size(contentW - fieldX - 16, 26);
+            _cboLdVersion.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _cboLdVersion.SelectedIndexChanged += OnLdVersionSelectedIndexChanged;
+            grpSettings.Controls.Add(_cboLdVersion);
+
+            // Row 5: Export folder
             Label lblDir = new Label();
             lblDir.Text = "匯出資料夾：";
-            lblDir.Location = new Point(14, 98);
+            lblDir.Location = new Point(14, 168);
             lblDir.Size = new Size(labelW, 24);
             lblDir.TextAlign = ContentAlignment.MiddleLeft;
             grpSettings.Controls.Add(lblDir);
 
-            int btnW1 = 78;
-            int btnW2 = 60;
-            int btnW3 = 96;
+            int btnW1 = 80;
+            int btnW2 = 64;
+            int btnW3 = 108;
             int dirRightBtnsW = btnW1 + btnW2 + btnW3 + 12;
 
             _txtOutputDir = new TextBox();
-            _txtOutputDir.Location = new Point(fieldX, 96);
+            _txtOutputDir.Location = new Point(fieldX, 166);
             _txtOutputDir.Size = new Size(contentW - fieldX - 16 - dirRightBtnsW - 8, 25);
             _txtOutputDir.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _txtOutputDir.Text = _defaultOutputDir;
@@ -233,7 +296,7 @@ namespace FgoTwChaldeaExporter
 
             _btnBrowse = new Button();
             _btnBrowse.Text = "瀏覽...";
-            _btnBrowse.Location = new Point(contentW - 16 - dirRightBtnsW, 94);
+            _btnBrowse.Location = new Point(contentW - 16 - dirRightBtnsW, 164);
             _btnBrowse.Size = new Size(btnW1, 28);
             _btnBrowse.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnBrowse.Click += OnBrowseOutputDir;
@@ -241,7 +304,7 @@ namespace FgoTwChaldeaExporter
 
             _btnResetDir = new Button();
             _btnResetDir.Text = "預設";
-            _btnResetDir.Location = new Point(_btnBrowse.Right + 6, 94);
+            _btnResetDir.Location = new Point(_btnBrowse.Right + 6, 164);
             _btnResetDir.Size = new Size(btnW2, 28);
             _btnResetDir.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnResetDir.Click += OnResetOutputDir;
@@ -249,27 +312,26 @@ namespace FgoTwChaldeaExporter
 
             _btnOpenDir = new Button();
             _btnOpenDir.Text = "開啟資料夾";
-            _btnOpenDir.Location = new Point(_btnResetDir.Right + 6, 94);
+            _btnOpenDir.Location = new Point(_btnResetDir.Right + 6, 164);
             _btnOpenDir.Size = new Size(btnW3, 28);
             _btnOpenDir.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnOpenDir.Click += OnOpenOutputDir;
             grpSettings.Controls.Add(_btnOpenDir);
 
-            // Row 4: Instance index, Timeout, NoRelaunch
+            // Row 6: Instance index, Timeout, NoRelaunch (high-DPI friendly widths)
             Label lblIndex = new Label();
             lblIndex.Text = "多開模擬器編號：";
-            lblIndex.Location = new Point(14, 134);
-            lblIndex.Size = new Size(labelW + 18, 24);
-            lblIndex.TextAlign = ContentAlignment.MiddleLeft;
+            lblIndex.Location = new Point(14, 204);
+            lblIndex.AutoSize = true;
             grpSettings.Controls.Add(lblIndex);
 
             _numIndex = new NumericUpDown();
-            _numIndex.Location = new Point(lblIndex.Right + 4, 132);
+            _numIndex.Location = new Point(146, 201);
             _numIndex.Size = new Size(58, 25);
             _numIndex.Minimum = 0;
             _numIndex.Maximum = 20;
             _numIndex.Value = 0;
-            _numIndex.ValueChanged += delegate { SaveGuiSettings(); };
+            _numIndex.ValueChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_numIndex);
 
             string idxTip = "對應雷電多開器的模擬器編號（0 為預設第 1 個模擬器；若無多開維持 0 即可）。";
@@ -278,41 +340,40 @@ namespace FgoTwChaldeaExporter
 
             Label lblTimeout = new Label();
             lblTimeout.Text = "等待登入逾時(秒)：";
-            lblTimeout.Location = new Point(_numIndex.Right + 22, 134);
-            lblTimeout.Size = new Size(136, 24);
-            lblTimeout.TextAlign = ContentAlignment.MiddleLeft;
+            lblTimeout.Location = new Point(_numIndex.Right + 22, 204);
+            lblTimeout.AutoSize = true;
             grpSettings.Controls.Add(lblTimeout);
 
             _numTimeout = new NumericUpDown();
-            _numTimeout.Location = new Point(lblTimeout.Right + 4, 132);
+            _numTimeout.Location = new Point(372, 201);
             _numTimeout.Size = new Size(72, 25);
             _numTimeout.Minimum = 60;
             _numTimeout.Maximum = 900;
             _numTimeout.Increment = 30;
             _numTimeout.Value = 300;
-            _numTimeout.ValueChanged += delegate { SaveGuiSettings(); };
+            _numTimeout.ValueChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_numTimeout);
 
             _chkNoRelaunch = new CheckBox();
             _chkNoRelaunch.Text = "還原設定後不重啟模擬器";
-            _chkNoRelaunch.Location = new Point(_numTimeout.Right + 24, 133);
-            _chkNoRelaunch.Size = new Size(210, 24);
+            _chkNoRelaunch.Location = new Point(_numTimeout.Right + 24, 202);
+            _chkNoRelaunch.AutoSize = true;
             _chkNoRelaunch.Checked = false;
-            _chkNoRelaunch.CheckedChanged += delegate { SaveGuiSettings(); };
+            _chkNoRelaunch.CheckedChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_chkNoRelaunch);
 
-            // Row 5: Auto-enter game checkbox
+            // Row 7: Auto-enter game checkbox
             _chkAutoEnter = new CheckBox();
             _chkAutoEnter.Text = "全自動模式：開啟遊戲後自動偵測畫面點擊進入（支援片頭與標題畫面；遇登入視窗自動暫停）";
-            _chkAutoEnter.Location = new Point(14, 166);
+            _chkAutoEnter.Location = new Point(14, 236);
             _chkAutoEnter.Size = new Size(contentW - 28, 24);
             _chkAutoEnter.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _chkAutoEnter.Checked = true;
-            _chkAutoEnter.CheckedChanged += delegate { SaveGuiSettings(); };
+            _chkAutoEnter.CheckedChanged += delegate { if (!_suppressEvents) SaveGuiSettings(); };
             grpSettings.Controls.Add(_chkAutoEnter);
             _toolTip.SetToolTip(_chkAutoEnter, "勾選後程式會透過畫面分析自動點擊安全區域進入遊戲（避開載入畫面與底部按鈕），無須手動操作；取消勾選則改為手動點擊進入。");
 
-            // 2. Action Buttons Row
+            // 2. Action Buttons Row (high-DPI friendly widths)
             int btnRowY = grpSettings.Bottom + 12;
 
             _btnStart = new Button();
@@ -331,7 +392,7 @@ namespace FgoTwChaldeaExporter
             _btnCancel = new Button();
             _btnCancel.Text = "停止並還原";
             _btnCancel.Location = new Point(_btnStart.Right + 10, btnRowY);
-            _btnCancel.Size = new Size(116, 38);
+            _btnCancel.Size = new Size(118, 38);
             _btnCancel.Enabled = false;
             _btnCancel.BackColor = Color.FromArgb(229, 57, 53);
             _btnCancel.ForeColor = Color.White;
@@ -344,21 +405,21 @@ namespace FgoTwChaldeaExporter
             _btnSanitizeFile = new Button();
             _btnSanitizeFile.Text = "離線去敏既有檔案...";
             _btnSanitizeFile.Location = new Point(_btnCancel.Right + 14, btnRowY + 3);
-            _btnSanitizeFile.Size = new Size(148, 32);
+            _btnSanitizeFile.Size = new Size(162, 32);
             _btnSanitizeFile.Click += OnSanitizeExistingFileClick;
             this.Controls.Add(_btnSanitizeFile);
 
             _btnPathSettings = new Button();
             _btnPathSettings.Text = "程式路徑設定...";
             _btnPathSettings.Location = new Point(_btnSanitizeFile.Right + 8, btnRowY + 3);
-            _btnPathSettings.Size = new Size(124, 32);
+            _btnPathSettings.Size = new Size(136, 32);
             _btnPathSettings.Click += OnPathSettingsClick;
             this.Controls.Add(_btnPathSettings);
 
             _btnRestore = new Button();
             _btnRestore.Text = "手動還原設定";
-            _btnRestore.Location = new Point(this.ClientSize.Width - pad - 122, btnRowY + 3);
-            _btnRestore.Size = new Size(122, 32);
+            _btnRestore.Location = new Point(this.ClientSize.Width - pad - 134, btnRowY + 3);
+            _btnRestore.Size = new Size(134, 32);
             _btnRestore.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _btnRestore.Click += OnRestoreClick;
             this.Controls.Add(_btnRestore);
@@ -419,15 +480,33 @@ namespace FgoTwChaldeaExporter
                 "※ 目前僅支援雷電模擬器 (LDPlayer) 搭配 Reqable。請選擇上方的「遊戲伺服器」、「匯出模式」與「匯出資料夾」，按下「開始匯出」後即會自動執行。",
                 PromptLevel.Info);
 
-            // 4. Detailed Log GroupBox
+            // 4. Detailed Log GroupBox + Sanitized Diagnostic Log Buttons
             int footerH = 30;
             GroupBox grpLog = new GroupBox();
-            grpLog.Text = "詳細執行紀錄";
+            grpLog.Text = "詳細執行紀錄（自動保留最近 5 份於 logs/）";
             grpLog.Location = new Point(pad, grpProgress.Bottom + 10);
             grpLog.Size = new Size(contentW, this.ClientSize.Height - grpProgress.Bottom - footerH - 18);
             grpLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             grpLog.BackColor = Color.White;
             this.Controls.Add(grpLog);
+
+            _btnExportLog = new Button();
+            _btnExportLog.Text = "匯出排錯檔...";
+            _btnExportLog.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            _btnExportLog.Size = new Size(106, 24);
+            _btnExportLog.Location = new Point(grpLog.ClientSize.Width - 116, 16);
+            _btnExportLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnExportLog.Click += OnExportDiagnosticLogClick;
+            grpLog.Controls.Add(_btnExportLog);
+
+            _btnCopyLog = new Button();
+            _btnCopyLog.Text = "複製去敏紀錄";
+            _btnCopyLog.Font = new Font("Microsoft JhengHei UI", 8.5f, FontStyle.Regular);
+            _btnCopyLog.Size = new Size(106, 24);
+            _btnCopyLog.Location = new Point(_btnExportLog.Left - 112, 16);
+            _btnCopyLog.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnCopyLog.Click += OnCopyDiagnosticLogClick;
+            grpLog.Controls.Add(_btnCopyLog);
 
             _rtbLog = new RichTextBox();
             _rtbLog.ReadOnly = true;
@@ -435,8 +514,8 @@ namespace FgoTwChaldeaExporter
             _rtbLog.BackColor = Color.FromArgb(24, 26, 31);
             _rtbLog.ForeColor = Color.FromArgb(224, 228, 234);
             _rtbLog.Font = new Font("Consolas", 9.5f, FontStyle.Regular);
-            _rtbLog.Location = new Point(10, 22);
-            _rtbLog.Size = new Size(grpLog.ClientSize.Width - 20, grpLog.ClientSize.Height - 32);
+            _rtbLog.Location = new Point(10, 44);
+            _rtbLog.Size = new Size(grpLog.ClientSize.Width - 20, grpLog.ClientSize.Height - 54);
             _rtbLog.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _rtbLog.WordWrap = true;
             grpLog.Controls.Add(_rtbLog);
@@ -474,8 +553,130 @@ namespace FgoTwChaldeaExporter
             pnlFooter.Controls.Add(lnkGitHub);
         }
 
+        private void OnCaptureModeSelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_suppressEvents) return;
+            SaveGuiSettings();
+            RefreshEnvironmentStatus(false);
+            if (!_isRunning)
+            {
+                UpdateIdlePromptForSelectedMode();
+            }
+        }
+
+        private void OnLdVersionSelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_suppressEvents) return;
+            int idx = _cboLdVersion.SelectedIndex;
+            if (idx <= 0 || idx >= _ldVersionPaths.Count)
+            {
+                _customLdPlayerDir = null;
+            }
+            else
+            {
+                _customLdPlayerDir = _ldVersionPaths[idx];
+            }
+            SaveGuiSettings();
+            RefreshEnvironmentStatus(false);
+        }
+
+        private void PopulateLdPlayerVersionsDropdown()
+        {
+            _suppressEvents = true;
+            try
+            {
+                _cboLdVersion.Items.Clear();
+                _ldVersionPaths.Clear();
+
+                _cboLdVersion.Items.Add("自動偵測（優先使用目前執行中的模擬器）");
+                _ldVersionPaths.Add(null);
+
+                System.Collections.Generic.List<string> allDirs = ExporterEngine.FindAllLdPlayerDirs();
+                if (!string.IsNullOrEmpty(_customLdPlayerDir) && Directory.Exists(_customLdPlayerDir))
+                {
+                    bool exists = false;
+                    for (int i = 0; i < allDirs.Count; i++)
+                    {
+                        if (allDirs[i].Equals(_customLdPlayerDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) allDirs.Add(_customLdPlayerDir);
+                }
+
+                int selectIdx = 0;
+                for (int i = 0; i < allDirs.Count; i++)
+                {
+                    string dir = allDirs[i];
+                    string folderName = Path.GetFileName(dir.TrimEnd('\\', '/'));
+                    _cboLdVersion.Items.Add(folderName + " — " + dir);
+                    _ldVersionPaths.Add(dir);
+                    if (!string.IsNullOrEmpty(_customLdPlayerDir) &&
+                        dir.Equals(_customLdPlayerDir, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectIdx = i + 1;
+                    }
+                }
+                _cboLdVersion.SelectedIndex = selectIdx;
+            }
+            finally
+            {
+                _suppressEvents = false;
+            }
+        }
+
+        private void OnCopyDiagnosticLogClick(object sender, EventArgs e)
+        {
+            try
+            {
+                string sanitized = ExporterEngine.SanitizeDiagnosticText(_rtbLog.Text);
+                if (string.IsNullOrEmpty(sanitized.Trim()))
+                {
+                    MessageBox.Show(this, "目前尚無執行紀錄可複製。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                Clipboard.SetText(sanitized);
+                MessageBox.Show(this, "已複製去敏後的排錯紀錄至剪貼簿（已自動遮罩本機使用者路徑，且不含任何帳號憑證）。", "複製成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "複製失敗: " + ex.Message, "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void OnExportDiagnosticLogClick(object sender, EventArgs e)
+        {
+            string sanitized = ExporterEngine.SanitizeDiagnosticText(_rtbLog.Text);
+            if (string.IsNullOrEmpty(sanitized.Trim()))
+            {
+                MessageBox.Show(this, "目前尚無執行紀錄可匯出。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Title = "匯出去敏排錯紀錄";
+                sfd.Filter = "排錯紀錄檔 (*.log;*.txt)|*.log;*.txt|所有檔案 (*.*)|*.*";
+                sfd.FileName = "FGOChaldeaSync_diag_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".log";
+                if (sfd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(sfd.FileName))
+                {
+                    try
+                    {
+                        File.WriteAllText(sfd.FileName, sanitized, new UTF8Encoding(false));
+                        MessageBox.Show(this, "已匯出去敏排錯紀錄（已遮罩本機使用者路徑，不含帳號憑證）：\n" + sfd.FileName, "匯出完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, "匯出失敗: " + ex.Message, "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                }
+            }
+        }
+
         private void OnModeSelectedIndexChanged(object sender, EventArgs e)
         {
+            if (_suppressEvents) return;
             SaveGuiSettings();
             if (!_isRunning)
             {
@@ -485,16 +686,23 @@ namespace FgoTwChaldeaExporter
 
         private void UpdateIdlePromptForSelectedMode()
         {
+            bool useBuiltIn = (_cboCaptureMode.SelectedIndex == 0);
             if (_cboMode.SelectedIndex != 0)
             {
                 ApplyPromptStyle(
                     "⚠ 安全警告：完整模式會包含 userId / usk / authKey / secretKey 等帳號驗證資訊，匯出檔案切勿任意外傳給第三方，否則造成損失後果自負！",
                     PromptLevel.Warning);
             }
+            else if (useBuiltIn)
+            {
+                ApplyPromptStyle(
+                    "※ 目前使用「內建輕量代理」（僅需雷電模擬器 9 / 14，免裝 Reqable、免防火牆）。選好伺服器與資料夾後按「開始匯出」即可全自動執行。",
+                    PromptLevel.Info);
+            }
             else
             {
                 ApplyPromptStyle(
-                    "※ 目前僅支援雷電模擬器 (LDPlayer) 搭配 Reqable。請選擇上方的「遊戲伺服器」、「匯出模式」與「匯出資料夾」，按下「開始匯出」後即會自動執行。",
+                    "※ 目前使用「Reqable 備援模式」（需安裝雷電模擬器 + Reqable）。請確認 Reqable 處於關閉狀態後按「開始匯出」。",
                     PromptLevel.Info);
             }
         }
@@ -562,11 +770,14 @@ namespace FgoTwChaldeaExporter
 
             _txtOutputDir.Text = outputDir;
 
-            // Verify LDPlayer & Reqable paths before launching worker; show install/browse dialog if missing
+            bool useBuiltIn = (_cboCaptureMode.SelectedIndex == 0);
+
+            // Verify LDPlayer (and Reqable only when Reqable legacy mode is selected)
             string detectedLd = ExporterEngine.FindLdPlayerDir(_customLdPlayerDir);
             if (string.IsNullOrEmpty(detectedLd))
             {
                 detectedLd = ShowMissingProgramDialog(true);
+                PopulateLdPlayerVersionsDropdown();
                 RefreshEnvironmentStatus(false);
                 if (string.IsNullOrEmpty(detectedLd))
                 {
@@ -574,14 +785,18 @@ namespace FgoTwChaldeaExporter
                 }
             }
 
-            string detectedReqable = ExporterEngine.FindReqableExe(_customReqableExe);
-            if (string.IsNullOrEmpty(detectedReqable))
+            string detectedReqable = null;
+            if (!useBuiltIn)
             {
-                detectedReqable = ShowMissingProgramDialog(false);
-                RefreshEnvironmentStatus(false);
+                detectedReqable = ExporterEngine.FindReqableExe(_customReqableExe);
                 if (string.IsNullOrEmpty(detectedReqable))
                 {
-                    return;
+                    detectedReqable = ShowMissingProgramDialog(false);
+                    RefreshEnvironmentStatus(false);
+                    if (string.IsNullOrEmpty(detectedReqable))
+                    {
+                        return;
+                    }
                 }
             }
 
@@ -611,6 +826,7 @@ namespace FgoTwChaldeaExporter
 
             ExporterOptions opts = new ExporterOptions();
             opts.Server = (FgoServer)Math.Max(0, _cboServer.SelectedIndex);
+            opts.CaptureMode = useBuiltIn ? CaptureEngineMode.BuiltInProxy : CaptureEngineMode.ReqableLegacy;
             opts.LdPlayerDir = detectedLd;
             opts.ReqableExe = detectedReqable;
             opts.Sanitize = (_cboMode.SelectedIndex == 0);
@@ -876,6 +1092,7 @@ namespace FgoTwChaldeaExporter
                     _customLdPlayerDir = string.IsNullOrEmpty(txtLd.Text.Trim()) ? null : NormalizePath(txtLd.Text.Trim());
                     _customReqableExe = string.IsNullOrEmpty(txtReq.Text.Trim()) ? null : NormalizePath(txtReq.Text.Trim());
                     SaveGuiSettings();
+                    PopulateLdPlayerVersionsDropdown();
                     RefreshEnvironmentStatus(false);
                     AppendLogUi(LogLevel.Info, "已更新程式路徑設定：LDPlayer=" + (_customLdPlayerDir ?? "(自動)") + "｜Reqable=" + (_customReqableExe ?? "(自動)"));
                 }
@@ -885,6 +1102,11 @@ namespace FgoTwChaldeaExporter
         private void OnEnvironmentItemClick(bool isLdPlayer)
         {
             if (_isRunning) return;
+            if (!isLdPlayer && _cboCaptureMode.SelectedIndex == 0)
+            {
+                OnPathSettingsClick(this, EventArgs.Empty);
+                return;
+            }
             string found = isLdPlayer
                 ? ExporterEngine.FindLdPlayerDir(_customLdPlayerDir)
                 : ExporterEngine.FindReqableExe(_customReqableExe);
@@ -892,6 +1114,7 @@ namespace FgoTwChaldeaExporter
             if (string.IsNullOrEmpty(found))
             {
                 ShowMissingProgramDialog(isLdPlayer);
+                PopulateLdPlayerVersionsDropdown();
                 RefreshEnvironmentStatus(false);
             }
             else
@@ -902,14 +1125,19 @@ namespace FgoTwChaldeaExporter
 
         private void RefreshEnvironmentStatus(bool logIfMissing)
         {
+            bool useBuiltIn = (_cboCaptureMode.SelectedIndex == 0);
             string ld = ExporterEngine.FindLdPlayerDir(_customLdPlayerDir);
-            string req = ExporterEngine.FindReqableExe(_customReqableExe);
+
+            _lblReqNote.Text = useBuiltIn
+                ? "環境需求（僅支援雷電模擬器；免裝 Reqable）："
+                : "環境需求（Reqable 備援模式：雷電模擬器 + Reqable）：";
 
             if (!string.IsNullOrEmpty(ld))
             {
-                _lnkLdStatus.Text = "雷電模擬器：✔ 已偵測";
+                string ldFolder = Path.GetFileName(ld.TrimEnd('\\', '/'));
+                _lnkLdStatus.Text = "雷電模擬器：✔ " + ldFolder;
                 _lnkLdStatus.LinkColor = Color.FromArgb(19, 115, 51);
-                _toolTip.SetToolTip(_lnkLdStatus, "已偵測路徑：" + ld + "（點擊可變更）");
+                _toolTip.SetToolTip(_lnkLdStatus, "目前使用路徑：" + ld + "（點擊可變更）");
             }
             else
             {
@@ -922,20 +1150,30 @@ namespace FgoTwChaldeaExporter
                 }
             }
 
-            if (!string.IsNullOrEmpty(req))
+            if (useBuiltIn)
             {
-                _lnkReqStatus.Text = "Reqable：✔ 已偵測";
+                _lnkReqStatus.Text = "抓包引擎：✔ 內建輕量代理";
                 _lnkReqStatus.LinkColor = Color.FromArgb(19, 115, 51);
-                _toolTip.SetToolTip(_lnkReqStatus, "已偵測路徑：" + req + "（點擊可變更）");
+                _toolTip.SetToolTip(_lnkReqStatus, "使用內建輕量抓包代理（免安裝 Reqable、透過 adb reverse 連線不觸發防火牆）");
             }
             else
             {
-                _lnkReqStatus.Text = "Reqable：✘ 未偵測（點此下載／指定）";
-                _lnkReqStatus.LinkColor = Color.FromArgb(197, 34, 31);
-                _toolTip.SetToolTip(_lnkReqStatus, "未偵測到 Reqable，點擊前往官網下載或手動指定 Reqable.exe 路徑");
-                if (logIfMissing)
+                string req = ExporterEngine.FindReqableExe(_customReqableExe);
+                if (!string.IsNullOrEmpty(req))
                 {
-                    AppendLogUi(LogLevel.Warn, "未偵測到 Reqable，請先安裝 (" + Program.ReqableDownloadUrl + ") 或透過「程式路徑設定...」指定位置。");
+                    _lnkReqStatus.Text = "Reqable：✔ 已偵測";
+                    _lnkReqStatus.LinkColor = Color.FromArgb(19, 115, 51);
+                    _toolTip.SetToolTip(_lnkReqStatus, "已偵測路徑：" + req + "（點擊可變更）");
+                }
+                else
+                {
+                    _lnkReqStatus.Text = "Reqable：✘ 未偵測（點此下載／指定）";
+                    _lnkReqStatus.LinkColor = Color.FromArgb(197, 34, 31);
+                    _toolTip.SetToolTip(_lnkReqStatus, "未偵測到 Reqable，點擊前往官網下載或手動指定 Reqable.exe 路徑");
+                    if (logIfMissing)
+                    {
+                        AppendLogUi(LogLevel.Warn, "未偵測到 Reqable，請先安裝 (" + Program.ReqableDownloadUrl + ") 或切換回「內建輕量代理」。");
+                    }
                 }
             }
         }
@@ -1159,7 +1397,9 @@ namespace FgoTwChaldeaExporter
         {
             _isRunning = running;
             _cboServer.Enabled = !running;
+            _cboCaptureMode.Enabled = !running;
             _cboMode.Enabled = !running;
+            _cboLdVersion.Enabled = !running;
             _txtOutputDir.Enabled = !running;
             _btnBrowse.Enabled = !running;
             _btnResetDir.Enabled = !running;
@@ -1201,7 +1441,9 @@ namespace FgoTwChaldeaExporter
             if (string.IsNullOrEmpty(path)) return path;
             try
             {
-                return Path.GetFullPath(path.Trim());
+                string norm = Path.GetFullPath(path.Trim());
+                if (norm.Length > 3) norm = norm.TrimEnd('\\', '/');
+                return norm;
             }
             catch
             {
@@ -1369,6 +1611,7 @@ namespace FgoTwChaldeaExporter
 
         private void LoadGuiSettings()
         {
+            _suppressEvents = true;
             try
             {
                 if (!File.Exists(_settingsPath)) return;
@@ -1380,6 +1623,10 @@ namespace FgoTwChaldeaExporter
                 if (s.ServerIndex >= 0 && s.ServerIndex < _cboServer.Items.Count)
                 {
                     _cboServer.SelectedIndex = s.ServerIndex;
+                }
+                if (s.CaptureModeIndex >= 0 && s.CaptureModeIndex < _cboCaptureMode.Items.Count)
+                {
+                    _cboCaptureMode.SelectedIndex = s.CaptureModeIndex;
                 }
                 if (s.ModeIndex >= 0 && s.ModeIndex < _cboMode.Items.Count)
                 {
@@ -1409,6 +1656,10 @@ namespace FgoTwChaldeaExporter
                 _chkNoRelaunch.Checked = s.NoRelaunch;
             }
             catch { }
+            finally
+            {
+                _suppressEvents = false;
+            }
         }
 
         private void SaveGuiSettings()
@@ -1417,6 +1668,7 @@ namespace FgoTwChaldeaExporter
             {
                 GuiSettings s = new GuiSettings();
                 s.ServerIndex = _cboServer.SelectedIndex;
+                s.CaptureModeIndex = _cboCaptureMode.SelectedIndex;
                 s.ModeIndex = _cboMode.SelectedIndex;
                 s.OutputDir = GetEffectiveOutputDir();
                 s.CustomLdPlayerDir = _customLdPlayerDir;

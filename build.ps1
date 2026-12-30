@@ -8,7 +8,8 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcFiles = @(
     (Join-Path $scriptDir "Program.cs"),
     (Join-Path $scriptDir "MainForm.cs"),
-    (Join-Path $scriptDir "ExporterCore.cs")
+    (Join-Path $scriptDir "ExporterCore.cs"),
+    (Join-Path $scriptDir "LocalMitmProxy.cs")
 )
 $ico = Join-Path $scriptDir "app.ico"
 $snk = Join-Path $scriptDir "FGOChaldeaSync_private.snk"

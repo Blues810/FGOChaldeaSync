@@ -38,7 +38,7 @@ namespace FgoTwChaldeaExporter
         Error
     }
 
-    internal enum LogLevel
+    public enum LogLevel
     {
         Step,
         Info,
@@ -47,9 +47,16 @@ namespace FgoTwChaldeaExporter
         Success
     }
 
+    internal enum CaptureEngineMode
+    {
+        BuiltInProxy = 0,
+        ReqableLegacy = 1
+    }
+
     internal class ExporterOptions
     {
         public FgoServer Server;
+        public CaptureEngineMode CaptureMode;
         public string LdPlayerDir;
         public int InstanceIndex;
         public string ReqableExe;
@@ -64,6 +71,7 @@ namespace FgoTwChaldeaExporter
         public ExporterOptions()
         {
             Server = FgoServer.TW;
+            CaptureMode = CaptureEngineMode.BuiltInProxy;
             LdPlayerDir = null;
             InstanceIndex = 0;
             ReqableExe = null;
@@ -212,8 +220,11 @@ namespace FgoTwChaldeaExporter
             "usk"
         };
 
+        private readonly string _baseDir;
         private readonly string _stateFilePath;
         private readonly object _restoreLock = new object();
+        private readonly object _runLogLock = new object();
+        private readonly StringBuilder _currentRunLog = new StringBuilder();
         private bool _restored = false;
         private RestoreState _activeState = null;
         private volatile bool _cancelRequested = false;
@@ -223,7 +234,62 @@ namespace FgoTwChaldeaExporter
 
         public ExporterEngine(string baseDir)
         {
+            _baseDir = baseDir;
             _stateFilePath = Path.Combine(baseDir, "restore_state.json");
+        }
+
+        public static string SanitizeDiagnosticText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string s = text;
+            try
+            {
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(userProfile))
+                {
+                    s = Regex.Replace(s, Regex.Escape(userProfile), "<USERPROFILE>", RegexOptions.IgnoreCase);
+                }
+            }
+            catch { }
+            s = Regex.Replace(s, @"[A-Za-z]:\\Users\\[^\\\r\n""'<>|]+", "<USERPROFILE>", RegexOptions.IgnoreCase);
+            return s;
+        }
+
+        private void ResetCurrentRunLog()
+        {
+            lock (_runLogLock)
+            {
+                _currentRunLog.Length = 0;
+            }
+        }
+
+        private void SaveCurrentRunLogRotated()
+        {
+            try
+            {
+                string content;
+                lock (_runLogLock)
+                {
+                    if (_currentRunLog.Length == 0) return;
+                    content = SanitizeDiagnosticText(_currentRunLog.ToString());
+                }
+                string logsDir = Path.Combine(_baseDir, "logs");
+                Directory.CreateDirectory(logsDir);
+                string fileName = "run_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".log";
+                WriteUtf8NoBom(Path.Combine(logsDir, fileName), content);
+
+                // Keep only latest 5 diagnostic logs
+                string[] existing = Directory.GetFiles(logsDir, "run_*.log");
+                if (existing.Length > 5)
+                {
+                    Array.Sort(existing, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < existing.Length - 5; i++)
+                    {
+                        try { File.Delete(existing[i]); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         public bool HasPendingRestoreState()
@@ -251,6 +317,14 @@ namespace FgoTwChaldeaExporter
 
         private void EmitLog(LogLevel level, string msg)
         {
+            try
+            {
+                lock (_runLogLock)
+                {
+                    _currentRunLog.Append('[').Append(DateTime.Now.ToString("HH:mm:ss")).Append("][").Append(level).Append("] ").AppendLine(msg ?? "");
+                }
+            }
+            catch { }
             LogCallback cb = OnLog;
             if (cb != null)
             {
@@ -349,14 +423,17 @@ namespace FgoTwChaldeaExporter
             _cancelRequested = false;
             _restored = false;
             _activeState = null;
+            ResetCurrentRunLog();
 
             ExportResult result = new ExportResult();
             result.Sanitized = opts.Sanitize;
             string tempExportedCertPath = null;
+            LocalMitmProxy builtInProxy = null;
 
             try
             {
-                EmitStage(5, "檢查環境與設定", "正在偵測雷電模擬器與 Reqable 環境，請稍候...", PromptLevel.Working);
+                bool useBuiltInProxy = (opts.CaptureMode == CaptureEngineMode.BuiltInProxy);
+                EmitStage(5, "檢查環境與設定", useBuiltInProxy ? "正在偵測雷電模擬器並啟動內建輕量抓包代理..." : "正在偵測雷電模擬器與 Reqable 環境，請稍候...", PromptLevel.Working);
 
                 // Ensure output directory exists (auto-create if missing)
                 if (string.IsNullOrEmpty(opts.OutputDir))
@@ -366,6 +443,13 @@ namespace FgoTwChaldeaExporter
                 Directory.CreateDirectory(opts.OutputDir);
                 string serverCode = GetServerCode(opts.Server);
                 string serverName = GetServerDisplayName(opts.Server);
+
+                // Structured diagnostic header for fast troubleshooting
+                TimeSpan tzOffset = TimeZoneInfo.Local.GetUtcOffset(DateTime.Now);
+                string tzSign = tzOffset < TimeSpan.Zero ? "-" : "+";
+                EmitLog(LogLevel.Info, string.Format("=== 環境診斷標頭 | FGOChaldeaSync {0} | OS={1} | UTC{2}{3:hh\\:mm} ===",
+                    Program.AppVersion, Environment.OSVersion.VersionString, tzSign, tzOffset.Duration()));
+                EmitLog(LogLevel.Info, "抓包引擎: " + (useBuiltInProxy ? "內建輕量代理（免裝 Reqable / adb reverse）" : "Reqable 備援模式"));
                 EmitLog(LogLevel.Info, "目標伺服器: " + serverName);
                 EmitLog(LogLevel.Info, "匯出資料夾: " + opts.OutputDir);
                 EmitLog(LogLevel.Info, "匯出模式: " + (opts.Sanitize ? "去敏模式（剔除帳號識別資訊，不寫出原始抓包檔）" : "完整模式（原始抓包 .txt + 解碼 .json）"));
@@ -374,7 +458,7 @@ namespace FgoTwChaldeaExporter
                     EmitLog(LogLevel.Warn, "提醒：日服／美服官方客戶端可能有額外 SSL 校驗或模擬器偵測限制，若無法抓包請確認客戶端環境。");
                 }
 
-                // 1. Locate LDPlayer & Reqable
+                // 1. Locate LDPlayer (and Reqable only in ReqableLegacy mode)
                 string ldDir = FindLdPlayerDir(opts.LdPlayerDir);
                 if (string.IsNullOrEmpty(ldDir))
                 {
@@ -387,44 +471,114 @@ namespace FgoTwChaldeaExporter
                     throw new Exception("找不到模擬器設定檔: " + configPath);
                 }
 
-                string reqableExe = FindReqableExe(opts.ReqableExe);
-                if (string.IsNullOrEmpty(reqableExe))
-                {
-                    throw new Exception("找不到 Reqable.exe，請確認已安裝 Reqable（預設路徑 C:\\Program Files\\Reqable\\Reqable.exe）。");
-                }
-
-                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                string reqableDataDir = Path.Combine(appData, "Reqable");
-                string reqableCertPath = Path.Combine(reqableDataDir, "certificate", "reqable-root.crt");
-                string reqableCaptureDir = Path.Combine(reqableDataDir, "capture");
-                string reqableCaptureCfg = Path.Combine(reqableDataDir, "config", "capture_config");
-                string reqablePrefsPath = Path.Combine(reqableDataDir, "Reqable", "shared_preferences.json");
-
-                string adbExe = FindPreferredAdbExe(ldDir, reqablePrefsPath);
-
-                int proxyPort = ReadReqableProxyPort(reqableCaptureCfg, 9000);
-                string proxyHost = ResolveProxyHost(opts.ProxyHost, reqableDataDir);
-
-                string certSource = null;
-                string resolvedCertPath = TryResolveLocalReqableCert(reqableDataDir, reqableCertPath, out certSource, out tempExportedCertPath);
+                string adbExe = null;
+                string reqableExe = null;
+                string reqableDataDir = null;
+                string reqableCertPath = null;
+                string reqableCaptureDir = null;
+                string reqableCaptureCfg = null;
+                int proxyPort = 9000;
+                string proxyHost = "127.0.0.1";
                 string certFileName = null;
-                if (!string.IsNullOrEmpty(resolvedCertPath))
-                {
-                    reqableCertPath = resolvedCertPath;
-                    certFileName = ComputeAndroidCertHashOld(reqableCertPath) + ".0";
-                }
 
-                EmitLog(LogLevel.Info, "雷電模擬器路徑: " + ldDir + " (編號 " + opts.InstanceIndex + ")");
-                EmitLog(LogLevel.Info, "使用 ADB 執行檔: " + adbExe);
-                EmitLog(LogLevel.Info, "Reqable 執行檔: " + reqableExe + " (代理位址: " + proxyHost + ":" + proxyPort + ")");
-                if (!string.IsNullOrEmpty(certFileName))
+                // Capture sync signals for BuiltInProxy mode
+                object captureLock = new object();
+                ManualResetEvent builtInCapturedEvent = new ManualResetEvent(false);
+                string builtInRaw = null;
+                string builtInJson = null;
+                string builtInSource = null;
+
+                if (useBuiltInProxy)
                 {
-                    EmitLog(LogLevel.Info, "Reqable CA 憑證來源: " + certSource + " (" + certFileName + ")");
+                    // Built-in proxy strictly uses LDPlayer's bundled adb.exe so no external ADB daemon kills adb reverse
+                    adbExe = Path.Combine(ldDir, "adb.exe");
+                    if (!File.Exists(adbExe))
+                    {
+                        adbExe = FindPreferredAdbExe(ldDir, null);
+                    }
+
+                    string domainsFile = Path.Combine(_baseDir, "proxy_domains.txt");
+                    ProxyDomainPolicy domainPolicy = ProxyDomainPolicy.Load(domainsFile, EmitLog);
+                    builtInProxy = new LocalMitmProxy(
+                        domainPolicy,
+                        EmitLog,
+                        delegate(string raw, string json, string src)
+                        {
+                            lock (captureLock)
+                            {
+                                if (builtInJson == null)
+                                {
+                                    builtInRaw = raw;
+                                    builtInJson = json;
+                                    builtInSource = src;
+                                    try { builtInCapturedEvent.Set(); } catch { }
+                                }
+                            }
+                        },
+                        null);
+                    builtInProxy.Start();
+                    proxyPort = builtInProxy.ListenPort;
+                    proxyHost = "127.0.0.1";
+
+                    tempExportedCertPath = builtInProxy.CertificateAuthority.ExportRootCertPemToTempFile();
+                    reqableCertPath = tempExportedCertPath;
+                    certFileName = builtInProxy.CertificateAuthority.AndroidCertFileName;
+
+                    EmitLog(LogLevel.Info, "雷電模擬器路徑: " + ldDir + " (編號 " + opts.InstanceIndex + ")");
+                    EmitLog(LogLevel.Info, "使用 ADB 執行檔: " + adbExe);
+                    EmitLog(LogLevel.Info, "暫時 Root CA 憑證: 純記憶體私鑰（效期 -2d ~ +7d，公開檔暫存 %TEMP%，雜湊 " + certFileName + "）");
                 }
                 else
                 {
-                    EmitLog(LogLevel.Warn, "尚未找到本機 reqable-root.crt 或 Windows Reqable 憑證，將於啟動 Reqable 後嘗試透過本機代理自動取得。");
+                    reqableExe = FindReqableExe(opts.ReqableExe);
+                    if (string.IsNullOrEmpty(reqableExe))
+                    {
+                        throw new Exception("找不到 Reqable.exe，請確認已安裝 Reqable（預設路徑 C:\\Program Files\\Reqable\\Reqable.exe）。");
+                    }
+
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    reqableDataDir = Path.Combine(appData, "Reqable");
+                    reqableCertPath = Path.Combine(reqableDataDir, "certificate", "reqable-root.crt");
+                    reqableCaptureDir = Path.Combine(reqableDataDir, "capture");
+                    reqableCaptureCfg = Path.Combine(reqableDataDir, "config", "capture_config");
+                    string reqablePrefsPath = Path.Combine(reqableDataDir, "Reqable", "shared_preferences.json");
+
+                    adbExe = FindPreferredAdbExe(ldDir, reqablePrefsPath);
+
+                    proxyPort = ReadReqableProxyPort(reqableCaptureCfg, 9000);
+                    proxyHost = ResolveProxyHost(opts.ProxyHost, reqableDataDir);
+
+                    string certSource = null;
+                    string resolvedCertPath = TryResolveLocalReqableCert(reqableDataDir, reqableCertPath, out certSource, out tempExportedCertPath);
+                    if (!string.IsNullOrEmpty(resolvedCertPath))
+                    {
+                        reqableCertPath = resolvedCertPath;
+                        certFileName = ComputeAndroidCertHashOld(reqableCertPath) + ".0";
+                    }
+
+                    EmitLog(LogLevel.Info, "雷電模擬器路徑: " + ldDir + " (編號 " + opts.InstanceIndex + ")");
+                    EmitLog(LogLevel.Info, "使用 ADB 執行檔: " + adbExe);
+                    EmitLog(LogLevel.Info, "Reqable 執行檔: " + reqableExe + " (代理位址: " + proxyHost + ":" + proxyPort + ")");
+                    if (!string.IsNullOrEmpty(certFileName))
+                    {
+                        EmitLog(LogLevel.Info, "Reqable CA 憑證來源: " + certSource + " (" + certFileName + ")");
+                    }
+                    else
+                    {
+                        EmitLog(LogLevel.Warn, "尚未找到本機 reqable-root.crt 或 Windows Reqable 憑證，將於啟動 Reqable 後嘗試透過本機代理自動取得。");
+                    }
                 }
+
+                // Log ADB version for diagnostics
+                try
+                {
+                    ProcessResult adbVer = RunProcess(adbExe, "version", 5000);
+                    string vLine = ((adbVer.StdOut ?? "").Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length > 0)
+                        ? (adbVer.StdOut ?? "").Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim()
+                        : "unknown";
+                    EmitLog(LogLevel.Info, "ADB 版本: " + vLine);
+                }
+                catch { }
 
                 // 2. Load existing restore state or create new state
                 RestoreState state = null;
@@ -523,11 +677,12 @@ namespace FgoTwChaldeaExporter
                     serial = state.Serial;
                 }
                 EmitLog(LogLevel.Info, "ADB 已連線至模擬器: " + serial);
+                LogEmulatorDiagnostics(adbExe, serial);
                 CheckCancelled();
 
-                // If local/Windows-store CA cert was not found yet, start Reqable first and fetch cert from its local proxy
+                // If Reqable legacy mode did not resolve CA cert locally yet, start Reqable first and fetch cert from proxy
                 bool reqableStarted = false;
-                if (string.IsNullOrEmpty(certFileName))
+                if (!useBuiltInProxy && string.IsNullOrEmpty(certFileName))
                 {
                     EmitStage(28, "[步驟 2/6] 啟動 Reqable 並自動取得 CA 憑證", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理）以自動取得 CA 憑證，請稍候...", PromptLevel.Working);
                     EmitLog(LogLevel.Step, "本機尚未有 reqable-root.crt，先啟動 Reqable 並透過本機代理取得 CA 憑證...");
@@ -539,7 +694,6 @@ namespace FgoTwChaldeaExporter
                     string downloadedPath = TryDownloadReqableCertFromProxy(proxyPort, null);
                     if (string.IsNullOrEmpty(downloadedPath))
                     {
-                        // Retry Windows cert store once in case starting Reqable just installed/updated it
                         downloadedPath = ExportReqableCertFromWindowsStore(null);
                     }
                     if (string.IsNullOrEmpty(downloadedPath))
@@ -554,9 +708,10 @@ namespace FgoTwChaldeaExporter
                     EmitLog(LogLevel.Info, "已透過 Reqable 自動取得 CA 憑證並暫存於 %TEMP% (" + certFileName + ")");
                 }
 
-                // 4. Step 2: Install Reqable CA certificate
-                EmitStage(32, "[步驟 2/6] 安裝 Reqable 系統 CA 憑證", "正在自動安裝 Reqable 系統憑證至模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
-                EmitLog(LogLevel.Step, "[2/6] 檢查並自動安裝 Reqable 系統 CA 憑證...");
+                // 4. Step 2: Install CA certificate into emulator
+                string caLabel = useBuiltInProxy ? "暫時 CA" : "Reqable CA";
+                EmitStage(32, "[步驟 2/6] 安裝 " + caLabel + " 系統憑證", "正在自動掛載系統憑證至模擬器，請稍候（無須手動操作）...", PromptLevel.Working);
+                EmitLog(LogLevel.Step, "[2/6] 檢查並自動安裝 " + caLabel + " 系統憑證...");
                 bool certInstalled = EnsureReqableCertInstalled(adbExe, serial, reqableCertPath, certFileName, ldConsole, configPath, state);
                 if (!string.IsNullOrEmpty(tempExportedCertPath))
                 {
@@ -565,13 +720,30 @@ namespace FgoTwChaldeaExporter
                 }
                 if (!certInstalled)
                 {
-                    throw new Exception("無法在模擬器中安裝 Reqable CA 系統憑證。");
+                    throw new Exception("無法在模擬器中安裝 " + caLabel + " 系統憑證。");
                 }
                 serial = state.Serial;
                 CheckCancelled();
 
-                // 5. Step 3: Start Reqable (without modifying Windows PC proxy)
-                if (!reqableStarted)
+                // 5. Step 3: Ensure proxy ready (Built-in adb reverse OR Reqable legacy)
+                if (useBuiltInProxy)
+                {
+                    EmitStage(46, "[步驟 3/6] 建立本機 adb reverse 通道", "正在透過 adb reverse 連結模擬器與內建輕量代理 (127.0.0.1:" + proxyPort + ")...", PromptLevel.Working);
+                    EmitLog(LogLevel.Step, "[3/6] 建立 adb reverse tcp:" + proxyPort + " tcp:" + proxyPort + " 通道（不觸發防火牆、不動 Windows 代理）...");
+
+                    state.AddedAdbReverse = true;
+                    state.ReversePort = proxyPort;
+                    SaveState(_stateFilePath, state);
+
+                    ProcessResult revRes = RunProcess(adbExe, string.Format("-s {0} reverse tcp:{1} tcp:{1}", serial, proxyPort), 10000);
+                    if (revRes.ExitCode != 0)
+                    {
+                        throw new Exception("建立 adb reverse 通道失敗: " + revRes.StdErr);
+                    }
+                    EmitLog(LogLevel.Info, "adb reverse 通道就緒 (127.0.0.1:" + proxyPort + ")。");
+                    CheckCancelled();
+                }
+                else if (!reqableStarted)
                 {
                     EmitStage(46, "[步驟 3/6] 啟動 Reqable 抓包代理", "正在啟動 Reqable（已鎖定不更改 Windows 系統代理），請稍候...", PromptLevel.Working);
                     EmitLog(LogLevel.Step, "[3/6] 啟動 Reqable 並確認抓包代理運作中（不更改 Windows 系統代理）...");
@@ -585,17 +757,17 @@ namespace FgoTwChaldeaExporter
                     EmitLog(LogLevel.Info, "[3/6] Reqable 抓包代理已就緒 (連接埠 " + proxyPort + ")。");
                 }
 
-                // 6. Step 4: Configure Android global proxy to Reqable LAN IP:port
+                // 6. Step 4: Configure Android global proxy
                 string proxyAddr = proxyHost + ":" + proxyPort;
                 EmitStage(58, "[步驟 4/6] 設定模擬器代理並驗證連線", "正在套用模擬器全域代理 " + proxyAddr + " 並測試連線...", PromptLevel.Working);
-                EmitLog(LogLevel.Step, "[4/6] 自動設定模擬器全域代理為 " + proxyAddr + " (對齊 Reqable 監聽位址)...");
+                EmitLog(LogLevel.Step, "[4/6] 自動設定模擬器全域代理為 " + proxyAddr + "...");
                 if (!state.ChangedProxy)
                 {
                     ProcessResult proxyGet = RunProcess(adbExe, string.Format("-s {0} shell settings get global http_proxy", serial), 10000);
                     string origProxy = (proxyGet.StdOut ?? "").Trim();
-                    if (IsStaleReqableProxy(origProxy, proxyHost, proxyPort))
+                    if (IsStaleReqableProxy(origProxy, proxyHost, proxyPort) || IsStaleLoopbackProxy(origProxy))
                     {
-                        EmitLog(LogLevel.Warn, "偵測到模擬器先前殘留 Reqable 代理 (" + origProxy + ")，結束還原時將徹底清除而非寫回殘留設定。");
+                        EmitLog(LogLevel.Warn, "偵測到模擬器先前殘留本機代理 (" + origProxy + ")，結束還原時將徹底清除而非寫回殘留設定。");
                         origProxy = "";
                     }
                     state.OriginalHttpProxy = origProxy;
@@ -613,11 +785,13 @@ namespace FgoTwChaldeaExporter
                 ProcessResult netChk = RunProcess(adbExe, string.Format("-s {0} shell \"busybox wget -T 3 -qO- http://{1}/ >/dev/null 2>&1 && echo OK || echo FAIL\"", serial, proxyAddr), 8000);
                 if (netChk.StdOut != null && netChk.StdOut.IndexOf("OK", StringComparison.Ordinal) >= 0)
                 {
-                    EmitLog(LogLevel.Info, "連線測試通過：模擬器可順利連線至 Reqable (" + proxyAddr + ")。");
+                    EmitLog(LogLevel.Info, "連線測試通過：模擬器可順利連線至本機代理 (" + proxyAddr + ")。");
                 }
                 else
                 {
-                    EmitLog(LogLevel.Warn, "模擬器連線至 " + proxyAddr + " 測試未回傳 OK，請確認防火牆允許 Reqable。");
+                    EmitLog(LogLevel.Warn, useBuiltInProxy
+                        ? "模擬器連線至 " + proxyAddr + " 探測未回傳 OK，將繼續嘗試監聽。"
+                        : "模擬器連線至 " + proxyAddr + " 測試未回傳 OK，請確認防火牆允許 Reqable。");
                 }
                 CheckCancelled();
 
@@ -633,7 +807,7 @@ namespace FgoTwChaldeaExporter
 
                 DateTime captureStartTime = DateTime.Now;
                 HashSet<string> existingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (Directory.Exists(reqableCaptureDir))
+                if (!useBuiltInProxy && !string.IsNullOrEmpty(reqableCaptureDir) && Directory.Exists(reqableCaptureDir))
                 {
                     string[] oldFiles = Directory.GetFiles(reqableCaptureDir, "*.reqable");
                     for (int i = 0; i < oldFiles.Length; i++)
@@ -657,18 +831,40 @@ namespace FgoTwChaldeaExporter
                 string capturedRaw;
                 string capturedJson;
                 string capturedSourceFile;
-                bool captured = WaitForTopLoginCapture(
-                    adbExe,
-                    serial,
-                    fgoPkg,
-                    opts.AutoEnterGame,
-                    reqableCaptureDir,
-                    captureStartTime,
-                    existingFiles,
-                    opts.TimeoutSeconds,
-                    out capturedRaw,
-                    out capturedJson,
-                    out capturedSourceFile);
+                bool captured;
+                if (useBuiltInProxy)
+                {
+                    captured = WaitForTopLoginFromBuiltInProxy(
+                        adbExe,
+                        serial,
+                        fgoPkg,
+                        opts.AutoEnterGame,
+                        builtInCapturedEvent,
+                        captureLock,
+                        delegate() { return builtInRaw; },
+                        delegate() { return builtInJson; },
+                        delegate() { return builtInSource; },
+                        opts.TimeoutSeconds,
+                        out capturedRaw,
+                        out capturedJson,
+                        out capturedSourceFile);
+                }
+                else
+                {
+                    captured = WaitForTopLoginCapture(
+                        adbExe,
+                        serial,
+                        fgoPkg,
+                        opts.AutoEnterGame,
+                        reqableCaptureDir,
+                        captureStartTime,
+                        existingFiles,
+                        opts.TimeoutSeconds,
+                        out capturedRaw,
+                        out capturedJson,
+                        out capturedSourceFile);
+                }
+                try { builtInCapturedEvent.Close(); } catch { }
 
                 if (!captured)
                 {
@@ -746,6 +942,23 @@ namespace FgoTwChaldeaExporter
             }
             finally
             {
+                if (builtInProxy != null)
+                {
+                    try
+                    {
+                        List<string> passthrough = builtInProxy.GetPassthroughHostsSnapshot();
+                        EmitLog(LogLevel.Info, string.Format("[Proxy] 連線統計：FGO 解密成功={0}｜失敗={1}｜非 FGO 直通連線={2}",
+                            builtInProxy.MitmSuccessCount, builtInProxy.MitmFailureCount, builtInProxy.PassthroughConnectionCount));
+                        if (passthrough.Count > 0)
+                        {
+                            int show = Math.Min(15, passthrough.Count);
+                            EmitLog(LogLevel.Info, "[Proxy] 直通網域清單（前 " + show + " 個）：" + string.Join(", ", passthrough.GetRange(0, show).ToArray()));
+                        }
+                        builtInProxy.Dispose();
+                        EmitLog(LogLevel.Info, "[Proxy] 已停止內建代理並銷毀記憶體暫時 Root CA 私鑰。");
+                    }
+                    catch { }
+                }
                 if (!string.IsNullOrEmpty(tempExportedCertPath))
                 {
                     try { if (File.Exists(tempExportedCertPath)) File.Delete(tempExportedCertPath); } catch { }
@@ -753,6 +966,7 @@ namespace FgoTwChaldeaExporter
                 }
                 EmitStage(93, "自動還原環境設定中", "正在自動清除代理、移除系統憑證並還原雷電模擬器原始設定，請勿強制關閉...", PromptLevel.Working);
                 SafeRestoreAll(opts.NoRelaunch);
+                SaveCurrentRunLogRotated();
 
                 if (result.Success)
                 {
@@ -1243,8 +1457,8 @@ namespace FgoTwChaldeaExporter
         {
             try
             {
-                // 1. Check current focused window to avoid tapping on SDK login / WebView / permission dialogs
-                ProcessResult focusRes = RunProcess(adbExe, string.Format("-s {0} shell \"dumpsys window windows | grep mCurrentFocus\"", serial), 5000);
+                // 1. Check current focused window (compatible with Android 9 through Android 14)
+                ProcessResult focusRes = RunProcess(adbExe, string.Format("-s {0} shell \"dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'\"", serial), 5000);
                 string focusOut = (focusRes.StdOut ?? "").Trim();
 
                 if (string.IsNullOrEmpty(focusOut) ||
@@ -1424,6 +1638,14 @@ namespace FgoTwChaldeaExporter
             decodedJson = null;
 
             byte[] bytes = TryReadAllBytesShared(path);
+            return TryExtractAndDecodeTopLoginBytes(bytes, out rawContent, out decodedJson);
+        }
+
+        public static bool TryExtractAndDecodeTopLoginBytes(byte[] bytes, out string rawContent, out string decodedJson)
+        {
+            rawContent = null;
+            decodedJson = null;
+
             if (bytes == null || bytes.Length < 100) return false;
 
             if (bytes.Length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B)
@@ -1775,7 +1997,8 @@ namespace FgoTwChaldeaExporter
                         if (string.IsNullOrEmpty(st.OriginalHttpProxy) ||
                             st.OriginalHttpProxy.Equals("null", StringComparison.OrdinalIgnoreCase) ||
                             st.OriginalHttpProxy == ":0" ||
-                            IsStaleReqableProxy(st.OriginalHttpProxy, null, st.ReversePort > 0 ? st.ReversePort : 9000))
+                            IsStaleReqableProxy(st.OriginalHttpProxy, null, st.ReversePort > 0 ? st.ReversePort : 9000) ||
+                            IsStaleLoopbackProxy(st.OriginalHttpProxy))
                         {
                             ClearAndroidGlobalProxy(adbExe, activeSerial);
                             EmitLog(LogLevel.Info, "已完整清除模擬器全域代理設定（含 http_proxy、global_http_proxy_host / port 並同步寫入磁碟）。");
@@ -1849,7 +2072,7 @@ namespace FgoTwChaldeaExporter
                                 "-s {0} shell \"su -c 'if [ -d /apex/com.android.conscrypt/cacerts ]; then for Z in $(pidof zygote 2>/dev/null) $(pidof zygote64 2>/dev/null); do nsenter --mount=/proc/$Z/ns/mnt -- umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; done; umount -l /apex/com.android.conscrypt/cacerts 2>/dev/null || true; fi; umount /system/etc/security/cacerts 2>/dev/null || umount -l /system/etc/security/cacerts 2>/dev/null || true'\"",
                                 activeSerial),
                             12000);
-                        EmitLog(LogLevel.Info, "已卸載 Reqable 暫時系統憑證掛載 (tmpfs)。");
+                        EmitLog(LogLevel.Info, "已卸載暫時系統憑證掛載 (tmpfs)。");
                     }
                     catch { }
                 }
@@ -2020,6 +2243,127 @@ namespace FgoTwChaldeaExporter
                 }
             }
             catch { }
+
+            return false;
+        }
+
+        public static bool IsStaleLoopbackProxy(string proxyValue)
+        {
+            if (string.IsNullOrEmpty(proxyValue)) return false;
+            string p = proxyValue.Trim();
+            return Regex.IsMatch(p, @"^(127\.0\.0\.1|localhost|10\.0\.2\.2):\d{2,5}$", RegexOptions.IgnoreCase);
+        }
+
+        private void LogEmulatorDiagnostics(string adbExe, string serial)
+        {
+            try
+            {
+                ProcessResult info = RunProcess(
+                    adbExe,
+                    string.Format("-s {0} shell \"echo REL=$(getprop ro.build.version.release); echo SDK=$(getprop ro.build.version.sdk); echo APEX=$([ -d /apex/com.android.conscrypt/cacerts ] && echo YES || echo NO); echo EPOCH=$(date -u +%s)\"", serial),
+                    8000);
+                string txt = info.StdOut ?? "";
+                string rel = Regex.Match(txt, @"REL=([^\r\n]*)").Groups[1].Value.Trim();
+                string sdk = Regex.Match(txt, @"SDK=([^\r\n]*)").Groups[1].Value.Trim();
+                string apex = Regex.Match(txt, @"APEX=([^\r\n]*)").Groups[1].Value.Trim();
+                string epochStr = Regex.Match(txt, @"EPOCH=(\d+)").Groups[1].Value.Trim();
+
+                string skewText = "unknown";
+                long emuEpoch;
+                if (long.TryParse(epochStr, out emuEpoch))
+                {
+                    long pcEpoch = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                    long diff = pcEpoch - emuEpoch;
+                    skewText = (diff >= 0 ? "+" : "") + diff + "s";
+                }
+                EmitLog(LogLevel.Info, string.Format("模擬器環境: Android {0} (API {1}) | Conscrypt APEX={2} | PC-模擬器 UTC 時差={3}",
+                    string.IsNullOrEmpty(rel) ? "?" : rel,
+                    string.IsNullOrEmpty(sdk) ? "?" : sdk,
+                    string.IsNullOrEmpty(apex) ? "?" : apex,
+                    skewText));
+            }
+            catch { }
+        }
+
+        private bool WaitForTopLoginFromBuiltInProxy(
+            string adbExe,
+            string serial,
+            string fgoPkg,
+            bool autoEnterGame,
+            ManualResetEvent capturedEvent,
+            object captureLock,
+            Func<string> getRaw,
+            Func<string> getJson,
+            Func<string> getSource,
+            int timeoutSeconds,
+            out string rawContent,
+            out string decodedJson,
+            out string sourceFile)
+        {
+            rawContent = null;
+            decodedJson = null;
+            sourceFile = null;
+
+            DateTime deadline = DateTime.Now.AddSeconds(timeoutSeconds);
+            DateTime lastUiTick = DateTime.MinValue;
+            DateTime nextAutoTapTime = DateTime.Now.AddSeconds(5);
+            int autoTapCount = 0;
+            bool pausedForLoginUi = false;
+
+            while (DateTime.Now < deadline)
+            {
+                CheckCancelled();
+
+                if (capturedEvent.WaitOne(200))
+                {
+                    lock (captureLock)
+                    {
+                        rawContent = getRaw();
+                        decodedJson = getJson();
+                        sourceFile = getSource();
+                    }
+                    if (!string.IsNullOrEmpty(decodedJson))
+                    {
+                        return true;
+                    }
+                }
+
+                if (autoEnterGame && DateTime.Now >= nextAutoTapTime)
+                {
+                    bool tapped = TrySmartAutoTapFgo(adbExe, serial, fgoPkg, ref autoTapCount, ref pausedForLoginUi);
+                    nextAutoTapTime = DateTime.Now.AddSeconds(tapped ? 3.5 : 2.5);
+                }
+
+                if ((DateTime.Now - lastUiTick).TotalSeconds >= 1)
+                {
+                    int remaining = Math.Max(0, (int)(deadline - DateTime.Now).TotalSeconds);
+                    if (autoEnterGame && !pausedForLoginUi)
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 全自動進入 FGO 遊戲中",
+                            string.Format("正在自動偵測模擬器畫面並點擊進入遊戲（已自動點擊 {0} 次，剩餘 {1} 秒；如遇帳號登入或更新彈窗請手動操作）。", autoTapCount, remaining),
+                            PromptLevel.Working);
+                    }
+                    else if (autoEnterGame && pausedForLoginUi)
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 需要手動操作：偵測到登入／系統視窗",
+                            "【需要手動操作】模擬器目前顯示帳號登入或系統彈窗，已暫停自動點擊。請手動完成操作進入遊戲（剩餘 " + remaining + " 秒）。",
+                            PromptLevel.ActionRequired);
+                    }
+                    else
+                    {
+                        EmitStage(
+                            72,
+                            "[步驟 5/6] 等待手動操作：進入 FGO 遊戲主畫面",
+                            "【需要手動操作】請到雷電模擬器中點擊進入 FGO 遊戲，直到出現公告或主畫面（地球儀）！程式會自動偵測登入資料（剩餘 " + remaining + " 秒）。",
+                            PromptLevel.ActionRequired);
+                    }
+                    lastUiTick = DateTime.Now;
+                }
+            }
 
             return false;
         }
@@ -2224,6 +2568,103 @@ namespace FgoTwChaldeaExporter
                 Thread.Sleep(1000);
             }
             throw new Exception("關閉雷電模擬器逾時。");
+        }
+
+        public static List<string> FindAllLdPlayerDirs()
+        {
+            List<string> results = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string> tryAdd = delegate(string dir)
+            {
+                if (string.IsNullOrEmpty(dir)) return;
+                try
+                {
+                    string norm = Path.GetFullPath(dir.Trim().Trim('"'));
+                    if (norm.Length > 3) norm = norm.TrimEnd('\\', '/');
+                    if (File.Exists(Path.Combine(norm, "ldconsole.exe")) && seen.Add(norm))
+                    {
+                        results.Add(norm);
+                    }
+                }
+                catch { }
+            };
+
+            // 1. Running dnplayer processes first
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("dnplayer");
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    try { tryAdd(Path.GetDirectoryName(procs[i].MainModule.FileName)); } catch { }
+                }
+            }
+            catch { }
+
+            // 2. Direct registry keys
+            RegistryKey[] directRoots = new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine };
+            string[] directKeys = new string[]
+            {
+                @"Software\leidian\LDPlayer9",
+                @"Software\leidian\LDPlayer14",
+                @"Software\leidian\LDPlayer12",
+                @"Software\leidian\LDPlayer",
+                @"Software\ChangZhi\dnplayer",
+                @"Software\XuanZhi\LDPlayer9",
+                @"Software\XuanZhi\LDPlayer14"
+            };
+            for (int r = 0; r < directRoots.Length; r++)
+            {
+                for (int k = 0; k < directKeys.Length; k++)
+                {
+                    try
+                    {
+                        using (RegistryKey key = directRoots[r].OpenSubKey(directKeys[k], false))
+                        {
+                            if (key == null) continue;
+                            object val = key.GetValue("InstallDir") ?? key.GetValue("InstallLocation");
+                            if (val != null) tryAdd(val.ToString());
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 3. Scan all fixed drives
+            string[] subPaths = new string[]
+            {
+                "LDPlayer\\LDPlayer9",
+                "LDPlayer9",
+                "LDPlayer\\LDPlayer14",
+                "LDPlayer14",
+                "LDPlayer\\LDPlayer12",
+                "LDPlayer12",
+                "LDPlayer\\LDPlayer4.0",
+                "LDPlayer\\LDPlayer4",
+                "leidian\\LDPlayer9",
+                "leidian\\LDPlayer14",
+                "ChangZhi\\dnplayer2",
+                "Program Files\\LDPlayer\\LDPlayer9",
+                "Program Files\\LDPlayer9",
+                "Program Files\\LDPlayer\\LDPlayer14",
+                "Program Files\\LDPlayer14"
+            };
+            try
+            {
+                DriveInfo[] drives = DriveInfo.GetDrives();
+                for (int d = 0; d < drives.Length; d++)
+                {
+                    if (drives[d].DriveType != DriveType.Fixed || !drives[d].IsReady) continue;
+                    string root = drives[d].RootDirectory.FullName;
+                    for (int s = 0; s < subPaths.Length; s++)
+                    {
+                        tryAdd(Path.Combine(root, subPaths[s]));
+                    }
+                }
+            }
+            catch { }
+
+            return results;
         }
 
         public static string FindLdPlayerDir(string explicitDir)

@@ -1,13 +1,13 @@
-# FGOChaldeaSync (`v1.0.4`)
+# FGOChaldeaSync (`v2.0.0`)
 
 **FGO → Chaldea 資料自動匯出工具**
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 - **版本更新紀錄**：[CHANGELOG.md](CHANGELOG.md)
 
-本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python 或額外環境，直接雙擊開啟即可操作。
+本工具為 Windows 原生圖形化執行檔（`FGOChaldeaSync.exe`），無須安裝 Python、無須額外執行環境，**`v2.0.0` 起內建輕量抓包代理，預設完全免安裝 Reqable**，直接雙擊開啟即可操作。
 
-> **前置環境需求**：電腦需先安裝 **雷電模擬器 (LDPlayer)**（官網下載：https://tw.ldplayer.net/ ）與 **Reqable**（官網下載：https://reqable.com/download ）。程式啟動時會自動偵測兩者，若找不到會提示官網下載網址或讓你手動指定安裝路徑。
+> **前置環境需求**：電腦只需安裝 **雷電模擬器 (LDPlayer 9 / LDPlayer 14)**（官網下載：https://tw.ldplayer.net/ ）。程式亦保留「Reqable 備援模式」（如需切換再另安裝 Reqable：https://reqable.com/download ）。
 
 ---
 
@@ -25,16 +25,17 @@
 4. **即時進度條與手動操作提示**：
    - 依階段顯示目前進度（`0%`～`100%`）與詳細執行紀錄。
    - 需要操作時會以醒目黃色提示框與倒數秒數提醒。
-5. **全自動設定與完整還原**：
-   - 自動開啟雷電模擬器 ADB 偵錯與 Root（結束後自動還原 `leidian0.config`）。
-   - 自動透過 `tmpfs` 安裝 Reqable 系統 CA 憑證（無須改寫系統碟；若走系統碟 fallback，還原時會自動刪除系統碟內的憑證檔）。
-   - 啟動 Reqable 前自動暫時關閉其 `proxySystem`（**不更改 Windows 系統代理、不影響 PC 上網**），僅設定模擬器全域代理並於結束或按「停止並還原」時自動清除。
-6. **跨電腦自動偵測與全自動點擊進入遊戲**：
-   - **跨電腦路徑偵測**：依序透過「執行中程序 → Windows 登錄檔 → 全硬碟掃描」自動尋找雷電模擬器與 Reqable；找不到時提供官網連結與手動選擇路徑功能。
+5. **內建輕量代理、全自動設定與完整還原**：
+   - **預設免裝 Reqable**：內建純記憶體暫時 Root CA（私鑰不落碟、效期 `-2d ~ +7d`、結束即銷毀）與輕量 HTTPS 代理，僅針對目標 FGO 網域解密（其餘連線純 TCP 直通），並透過 `adb reverse` 走本機動態空埠——**不觸發 Windows 防火牆、不受 VPN 影響、完全不動 Windows 系統代理與 Windows 憑證**。
+   - 自動開啟雷電模擬器 ADB 偵錯與 Root（結束後自動還原 `leidian0.config`），完整支援 **雷電 9（Android 9 `tmpfs`）** 與 **雷電 14（Android 14 Conscrypt APEX `nsenter`）** 系統憑證掛載與卸載。
+   - 保留 **Reqable 備援模式** 選項供過渡期使用；且支援外部可選 `proxy_domains.txt` 自行追加 FGO 網域（格式錯誤會自動退回內建清單）。
+6. **跨電腦與多版本雷電偵測、全自動點擊進入遊戲**：
+   - **雷電多版本自動偵測＋可選切換**：同時裝有雷電 9 與雷電 14 時，預設自動偵測目前執行中模擬器，也可直接由下拉選單指定版本。
    - **全自動點擊進入遊戲（可勾選開關）**：啟動 FGO 後透過畫面分析避開純黑載入與系統彈窗，自動點擊安全區域通過片頭與標題畫面觸發 `topLogin`；若偵測到帳號登入視窗會自動暫停並提示手動登入。
-7. **內建輔助功能**：
+7. **內建輔助與去敏排錯紀錄**：
    - **離線去敏既有檔案...**：不需啟動模擬器，即可將已匯出的 `.txt`／`.json` 轉為去敏版 Chaldea JSON。
-   - **手動還原設定**：若曾發生異常中斷，可一鍵從 `restore_state.json` 還原所有設定。
+   - **崩潰自動偵測與手動還原設定**：開啟程式若偵測到上次異常中斷留下的 `restore_state.json`，會主動提示立即一鍵還原代理、`adb reverse` 與模擬器設定。
+   - **去敏排錯紀錄**：內建「複製去敏紀錄」與「匯出排錯檔...」按鈕，並於 `logs/` 自動保留最近 5 份紀錄（自動遮罩本機使用者路徑且絕不寫入任何帳號憑證）。
 
 ---
 
@@ -45,10 +46,9 @@
 1. **安裝雷電模擬器 (LDPlayer 9 / LDPlayer 14)**
    - 前往官網下載安裝：https://tw.ldplayer.net/
    - 開啟雷電模擬器，在裡面安裝 **FGO**（繁中服 Google Play 版或官網 MyCard APK 版皆可）並**先登入好你的遊戲帳號**。
-2. **安裝 Reqable（抓包工具）**
-   - 前往官網下載 Windows 版並安裝：https://reqable.com/download
-   - ⚠️ **重要（首次使用必做）**：安裝完成後請**手動開啟一次 Reqable**，讓它完成初始化並安裝 Windows 根憑證，確認主畫面打開後即可**關閉 Reqable**。
-   - **免手動導出憑證、免另外裝 ADB**：`FGOChaldeaSync` 會自動從本機或 Windows 憑證存放區取得 Reqable CA 憑證，並直接使用雷電模擬器內建的 `adb.exe` 自動掛載，**不需要**在 Reqable 裡手動點「安裝證書到 Android」，也不需要自己開著 Reqable。
+2. **（可選）Reqable 備援模式**
+   - **`v2.0.0` 預設使用內建輕量代理，不需要安裝 Reqable！**
+   - 僅在需要使用「Reqable 備援模式」時，才需前往 https://reqable.com/download 安裝 Windows 版並先手動開啟一次完成初始化（之後關閉 Reqable，交由本工具自動啟動）。
 
 ### 第二步：下載並執行 `FGOChaldeaSync` 匯出資料
 
@@ -101,11 +101,11 @@
 
 ---
 
-## 官方下載與安全驗證 (`v1.0.4`)
+## 官方下載與安全驗證 (`v2.0.0`)
 
 - **官方最新版下載**：https://github.com/Blues810/FGOChaldeaSync/releases/latest
 - **PublicKeyToken**：`d6dc83bd629636e4`
-- **`FGOChaldeaSync.exe` SHA-256**：`0C190B0AB4EE12847D7CA64118C87409B13F63C5A105F44A3C118FE4FA3C84D7`
+- **`FGOChaldeaSync.exe` SHA-256**：`FCFDB703EF683444C92E47DFC50229844A1A99943416DD41136CCA6B37EC7600`
 - **壓縮檔（`.zip`）SHA-256 與 VirusTotal 掃描報告**：請見對應版本 [GitHub Releases](https://github.com/Blues810/FGOChaldeaSync/releases/latest) 頁面說明與隨附的 `SHA256SUMS.txt`。
 
 驗證指令（PowerShell）：
